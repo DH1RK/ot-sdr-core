@@ -4528,3 +4528,8 @@ if(ONAIR_DEBUG_SYMBOLS)
     COMMENT "Debug symbols: symbols_v${ONAIR_VERSION}.zip"
     VERBATIM)
 endif()
+
+# OpenTuner additions (see ot/)
+if(WIN32)
+  add_subdirectory(ot)
+endif()
