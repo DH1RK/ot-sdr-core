@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 DH1RK
 //
-// ot_probe: receive several DVB-S2 channels out of one wide capture with the OnAir core and send
-// each transport stream by UDP. Trial program for the OpenTuner SDR source (DH1RK/open_tuner #322).
+// ot_probe: receive several DVB-S2 channels out of one wide capture with ot_sdr.dll and send each
+// transport stream by UDP. Trial and test program of the library (DH1RK/open_tuner #322).
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -10,36 +10,27 @@
 #include <windows.h>
 #endif
 
-#include "dect2/common/ring.h"
+#include "ot_sdr.h"
 #include "dect2/dvbs/dvbs_gen.h"
-#include "dect2/dvbs/dvbs_rx.h"
-#include "dect2/engine/channelizer.h"
-#include "dect2/source/source.h"
-#include "dect2/tv/ts.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace dect2;
 using Clock = std::chrono::steady_clock;
-using Block = std::shared_ptr<const std::vector<cf32>>;
 
 namespace {
 
 constexpr size_t kBlockSize = 65536;
-constexpr double kQueueSeconds = 0.5; // signal that may wait for a slow channel before it is thrown away
 
 volatile std::sig_atomic_t gStop = 0;
 void onSignal(int) { gStop = 1; }
@@ -114,160 +105,50 @@ bool parse(int argc, char** argv, Options& o) {
     return o.rate > 0;
 }
 
-// Sends the transport stream in datagrams of 7 packets and keeps the figures for the status line.
-class TsOutput {
+// Reads the transport stream of one channel from the library and sends it in datagrams of 7 packets.
+class UdpOutput {
 public:
-    TsOutput(const std::string& host, int port) {
-        WSADATA wsa;
-        WSAStartup(MAKEWORD(2, 2), &wsa);
+    UdpOutput(ots_receiver* receiver, int channel, const std::string& host, int port) : receiver_(receiver), channel_(channel) {
         sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         addr_.sin_family = AF_INET;
         addr_.sin_port = htons(static_cast<u_short>(port));
         inet_pton(AF_INET, host.c_str(), &addr_.sin_addr);
-    }
-    ~TsOutput() {
-        closesocket(sock_);
-        WSACleanup();
-    }
-    void packets(const uint8_t* pk, size_t count, double secs) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (size_t i = 0; i < count; i++) demux_.feed(pk + i * 188);
-        demux_.advance(secs);
-        pending_.insert(pending_.end(), pk, pk + count * 188);
-        constexpr size_t datagram = 7 * 188;
-        size_t sent = 0;
-        for (; pending_.size() - sent >= datagram; sent += datagram)
-            sendto(sock_, reinterpret_cast<const char*>(pending_.data() + sent), static_cast<int>(datagram), 0,
-                   reinterpret_cast<const sockaddr*>(&addr_), sizeof addr_);
-        pending_.erase(pending_.begin(), pending_.begin() + sent);
-    }
-    TsSnapshot snapshot() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return demux_.snapshot();
-    }
-
-private:
-    SOCKET sock_;
-    sockaddr_in addr_{};
-    std::mutex mutex_;
-    std::vector<uint8_t> pending_;
-    TsDemux demux_;
-};
-
-// One receiver: takes the blocks of the capture, filters its channel out of them on its own thread
-// and decodes it.
-class Channel {
-public:
-    Channel(const ChannelSpec& spec, const Options& o, int port)
-        : spec_(spec), port_(port), out_(o.udpHost, port), maxQueue_(static_cast<size_t>(o.rate * kQueueSeconds / kBlockSize) + 1) {
-        offsetHz_ = (spec.freqMhz - o.centerMhz) * 1e6;
-        // the receiver gets a rate with room around the carrier, never more than the capture has
-        channelRate_ = std::min(o.rate, std::max(2e6, 3.0 * spec.sr));
-    }
-    ~Channel() { stop(); }
-
-    bool start(const Options& o) {
-        if (std::abs(offsetHz_) + spec_.sr * 1.35 / 2 > o.rate / 2) {
-            std::printf("%.3f MHz is outside the capture window (%.3f MHz +- %.3f MHz).\n", spec_.freqMhz, o.centerMhz, o.rate / 2e6);
-            return false;
-        }
-        if (!filter_.configure(o.rate, offsetHz_, channelRate_)) {
-            std::puts("The channel filter cannot be set up for these rates.");
-            return false;
-        }
-        receiver_.setPacketCallback([this](const uint8_t* pk, size_t n, double secs) { out_.packets(pk, n, secs); });
-        receiver_.configure(channelRate_);
-        receiver_.setSymbolRate(spec_.sr);
-        receiver_.setStandardHint(2);
-        if (o.cpuOnly) receiver_.setComputeMode(0);
-        if (!receiver_.ready()) {
-            std::puts("The receiver does not accept this sample rate.");
-            return false;
-        }
         thread_ = std::thread([this] { run(); });
-        return true;
     }
-
-    void push(const Block& block) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (queue_.size() >= maxQueue_) {
-                lost_ += queue_.front()->size();
-                queue_.pop_front();
-            }
-            queue_.push_back(block);
-        }
-        cv_.notify_one();
-    }
-
-    void stop() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            quit_ = true;
-        }
-        cv_.notify_all();
-        if (thread_.joinable()) thread_.join();
-        receiver_.resetNow(); // the decoder threads stop before the output goes away
-        receiver_.setPacketCallback({});
-    }
-
-    // One status line; also collects the figures for the summary.
-    void report(int number) {
-        if (receiver_.telemetry(tel_, seq_)) seq_ = tel_.seq;
-        const TsSnapshot ts = out_.snapshot();
-        const std::string service = ts.services.empty() ? "-" : ts.services.front().name;
-        reports_++;
-        if (tel_.state == 2) { locked_++; merSum_ += tel_.merDb; }
-        std::printf("   #%d %9.3f MHz %5.0f kS  %s  MER %4.1f dB  %-6s %-5s %5.0f kbit/s  CC %llu  lost %llu  '%s'\n", number,
-                    spec_.freqMhz, spec_.sr / 1e3, tel_.state == 2 ? "LOCK  " : tel_.state == 1 ? "partly" : "search", tel_.merDb,
-                    tel_.modulationName.empty() ? "-" : tel_.modulationName.c_str(), tel_.codeRate.empty() ? "-" : tel_.codeRate.c_str(),
-                    tel_.netBitrate / 1e3, static_cast<unsigned long long>(ts.ccErrors),
-                    static_cast<unsigned long long>(lost_.load()), service.c_str());
-    }
-
-    void summary(int number) {
-        const TsSnapshot ts = out_.snapshot();
-        std::printf("   #%d %9.3f MHz %5.0f kS  udp %d  locked %d/%d  MER %.1f dB  packets %llu  CC %llu  lost samples %llu\n", number,
-                    spec_.freqMhz, spec_.sr / 1e3, port_, locked_, reports_, locked_ ? merSum_ / locked_ : 0.0,
-                    static_cast<unsigned long long>(ts.totalPackets), static_cast<unsigned long long>(ts.ccErrors),
-                    static_cast<unsigned long long>(lost_.load()));
+    ~UdpOutput() {
+        quit_ = true;
+        thread_.join();
+        closesocket(sock_);
     }
 
 private:
     void run() {
-        std::vector<cf32> output;
-        for (;;) {
-            Block block;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [this] { return quit_ || !queue_.empty(); });
-                if (quit_) return;
-                block = std::move(queue_.front());
-                queue_.pop_front();
-            }
-            output.clear();
-            filter_.process(block->data(), block->size(), output);
-            if (!output.empty()) receiver_.feed(output.data(), output.size());
+        constexpr size_t datagram = 7 * 188;
+        std::vector<uint8_t> buffer(256 * 188), pending;
+        while (!quit_) {
+            const int n = ots_read_ts(receiver_, channel_, buffer.data(), static_cast<int>(buffer.size()), 100);
+            if (n < 0) break;
+            pending.insert(pending.end(), buffer.begin(), buffer.begin() + n);
+            size_t sent = 0;
+            for (; pending.size() - sent >= datagram; sent += datagram)
+                sendto(sock_, reinterpret_cast<const char*>(pending.data() + sent), static_cast<int>(datagram), 0,
+                       reinterpret_cast<const sockaddr*>(&addr_), sizeof addr_);
+            pending.erase(pending.begin(), pending.begin() + sent);
         }
     }
 
-    ChannelSpec spec_;
-    int port_;
-    double offsetHz_ = 0, channelRate_ = 0;
-    TsOutput out_;
-    ChannelFilter filter_;
-    DvbsReceiver receiver_;
-    DvbsTelemetry tel_;
-    uint64_t seq_ = 0;
-    int reports_ = 0, locked_ = 0;
-    double merSum_ = 0;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::deque<Block> queue_;
-    size_t maxQueue_;
-    std::atomic<uint64_t> lost_{0};
-    bool quit_ = false;
+    ots_receiver* receiver_;
+    int channel_;
+    SOCKET sock_;
+    sockaddr_in addr_{};
+    std::atomic<bool> quit_{false};
     std::thread thread_;
+};
+
+// Figures of one channel collected for the summary.
+struct Tally {
+    int reports = 0, locked = 0;
+    double merSum = 0;
 };
 
 // Test signals of all channels, made before the run starts so that making them does not count as
@@ -314,12 +195,12 @@ double cpuSeconds() {
 }
 
 // A coarse picture of the whole capture, to see where the carriers really are.
-void printSpectrum(const SpanScanner& scanner, double rate, double centerMhz) {
-    const std::vector<float> db = scanner.spectrumDb();
-    if (db.empty()) return;
-    const double floor = scanner.floorDb();
+void printSpectrum(ots_receiver* receiver, double rate, double centerMhz) {
+    std::vector<float> db(OTS_SPECTRUM_BINS);
+    float floor = 0;
+    if (!ots_get_spectrum(receiver, db.data(), static_cast<int>(db.size()), &floor)) return;
     constexpr double stepHz = 250e3;
-    std::puts("Capture spectrum (strongest value per 250 kHz, dB above the quietest part):");
+    std::puts("Capture spectrum (strongest value per 250 kHz, dB above the noise floor):");
     for (double lo = -rate / 2; lo < rate / 2 - 1; lo += stepHz) {
         const size_t from = static_cast<size_t>((lo + rate / 2) / rate * db.size());
         const size_t to = std::min(db.size(), static_cast<size_t>((lo + stepHz + rate / 2) / rate * db.size()));
@@ -330,6 +211,18 @@ void printSpectrum(const SpanScanner& scanner, double rate, double centerMhz) {
     }
 }
 
+void report(ots_receiver* receiver, int channel, Tally& tally) {
+    ots_channel_status s;
+    ots_get_channel_status(receiver, channel, &s);
+    tally.reports++;
+    if (s.state == 2) { tally.locked++; tally.merSum += s.mer_db; }
+    std::printf("   #%d %9.3f MHz %5.0f kS  %s  MER %4.1f dB  %-6s %-5s %5.0f kbit/s  CC %llu  lost %llu  '%s'\n", channel + 1,
+                s.freq / 1e6, s.symbol_rate / 1e3, s.state == 2 ? "LOCK  " : s.state == 1 ? "partly" : "search", s.mer_db,
+                s.modulation[0] ? s.modulation : "-", s.code_rate[0] ? s.code_rate : "-", s.bitrate / 1e3,
+                static_cast<unsigned long long>(s.ts_cc_errors), static_cast<unsigned long long>(s.lost_samples),
+                s.service[0] ? s.service : "-");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -338,95 +231,85 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSignal);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    std::vector<std::unique_ptr<Channel>> channels;
-    for (size_t i = 0; i < o.channels.size(); i++) {
-        const int port = o.udpPort + static_cast<int>(i);
-        auto channel = std::make_unique<Channel>(o.channels[i], o, port);
-        if (!channel->start(o)) return 2;
-        std::printf("Channel #%zu: %.3f MHz, %.0f kS, TS to udp://%s:%d\n", i + 1, o.channels[i].freqMhz, o.channels[i].sr / 1e3,
-                    o.udpHost.c_str(), port);
-        channels.push_back(std::move(channel));
-    }
+    ots_config config{};
+    config.sample_rate = o.rate;
+    config.center_freq = o.centerMhz * 1e6;
+    config.lnb_lo = o.lnbMhz * 1e6;
+    config.gain_db = o.gainDb;
+    config.sample_bits = o.cs8 ? 8 : 16;
+    config.use_gpu = o.cpuOnly ? 0 : 1;
+    if (!o.selftest) std::snprintf(config.uri, sizeof config.uri, "%s", o.uri.c_str());
 
-    IqRing ring(1u << 24);
-    std::unique_ptr<IqSource> source;
-    std::vector<int16_t> test;
+    std::vector<float> test;
+    std::vector<int16_t> signal;
     if (o.selftest) {
         if (o.seconds <= 0) o.seconds = 20;
         std::printf("Making %.0f s of test signal ...\n", o.seconds);
-        test = makeTestSignal(o, o.seconds);
-    } else {
-        DeviceInfo device;
-        device.kind = DeviceInfo::Native;
-        device.board = "pluto";
-        device.name = "pluto";
-        device.nativeArgs = o.uri;
-
-        TuneSettings tune;
-        tune.centerHz = (o.centerMhz - o.lnbMhz) * 1e6;
-        tune.sampleRate = o.rate;
-        tune.rateChosen = true;
-        tune.bandwidthMhz = o.rate / 1e6;
-        if (o.gainDb >= 0) { tune.gainDb = o.gainDb; tune.radio["gainmode"] = "manual"; }
-        else tune.radio["gainmode"] = "slow_attack";
-        if (o.cs8) tune.radio["iqformat"] = "cs8";
-
-        source = makeSource(device);
-        std::string error;
-        if (!source || !source->start(tune, ring, error)) {
-            std::printf("Cannot start the radio: %s\n", error.empty() ? "no driver" : error.c_str());
-            return 1;
-        }
-        std::printf("Radio %s at %.3f MHz IF, %.3f Msps%s\n", o.uri.c_str(), tune.centerHz / 1e6, source->sampleRate() / 1e6,
-                    o.cs8 ? ", 8 bit" : "");
-        if (std::abs(source->sampleRate() - o.rate) > 1.0) {
-            std::puts("The radio runs at another rate than asked for, stopping.");
-            source->stop();
-            return 1;
-        }
+        signal = makeTestSignal(o, o.seconds);
+        test.resize(2 * kBlockSize);
     }
 
-    SpanScanner scanner;
-    scanner.configure(o.rate);
-    uint64_t samples = 0, lastSamples = 0;
+    char error[256] = "";
+    ots_receiver* receiver = ots_create(&config, error, sizeof error);
+    if (!receiver) {
+        std::printf("Cannot start: %s\n", error);
+        return 1;
+    }
+    ots_radio_status radio;
+    ots_get_radio_status(receiver, &radio);
+    if (!o.selftest)
+        std::printf("Radio %s at %.3f MHz IF, %.3f Msps, %d bit\n", o.uri.c_str(), o.centerMhz - o.lnbMhz, radio.sample_rate / 1e6,
+                    radio.sample_bits);
+
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    std::vector<std::unique_ptr<UdpOutput>> outputs;
+    for (size_t i = 0; i < o.channels.size(); i++) {
+        const int number = static_cast<int>(i);
+        const int result = ots_set_channel(receiver, number, o.channels[i].freqMhz * 1e6, o.channels[i].sr);
+        if (result != OTS_OK) {
+            std::printf("Channel #%zu: %s\n", i + 1,
+                        result == OTS_ERROR_WINDOW ? "outside the capture window" : "cannot be set up");
+            outputs.clear();
+            ots_destroy(receiver);
+            return 2;
+        }
+        const int port = o.udpPort + number;
+        std::printf("Channel #%zu: %.3f MHz, %.0f kS, TS to udp://%s:%d\n", i + 1, o.channels[i].freqMhz, o.channels[i].sr / 1e3,
+                    o.udpHost.c_str(), port);
+        outputs.push_back(std::make_unique<UdpOutput>(receiver, number, o.udpHost, port));
+    }
+
+    std::vector<Tally> tallies(o.channels.size());
+    uint64_t fed = 0, lastSamples = 0;
     const auto begin = Clock::now();
     auto lastPrint = begin;
     const double firstCpu = cpuSeconds();
     double lastCpu = firstCpu;
 
     while (!gStop) {
-        std::shared_ptr<std::vector<cf32>> block;
         if (o.selftest) {
             // played at the real rate, so the load figures mean the same as with a radio
-            if (samples + kBlockSize > test.size() / 2) break;
-            if (static_cast<double>(samples) < std::chrono::duration<double>(Clock::now() - begin).count() * o.rate) {
-                block = std::make_shared<std::vector<cf32>>(kBlockSize);
-                const int16_t* from = test.data() + samples * 2;
-                for (size_t i = 0; i < kBlockSize; i++)
-                    (*block)[i] = cf32(from[2 * i] / 32768.0f, from[2 * i + 1] / 32768.0f);
+            if (fed + kBlockSize > signal.size() / 2) break;
+            if (static_cast<double>(fed) < std::chrono::duration<double>(Clock::now() - begin).count() * o.rate) {
+                for (size_t i = 0; i < 2 * kBlockSize; i++) test[i] = signal[2 * fed + i] / 32768.0f;
+                ots_feed(receiver, test.data(), static_cast<int>(kBlockSize));
+                fed += kBlockSize;
             } else std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } else if (ring.waitData(kBlockSize, std::chrono::microseconds(100000))) {
-            block = std::make_shared<std::vector<cf32>>(kBlockSize);
-            block->resize(ring.read(block->data(), kBlockSize));
-        }
-        if (block && !block->empty()) {
-            samples += block->size();
-            scanner.feed(block->data(), block->size());
-            const Block shared = block;
-            for (auto& channel : channels) channel->push(shared);
-        }
+        } else std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
         const auto now = Clock::now();
         const double since = std::chrono::duration<double>(now - lastPrint).count();
         if (since >= 2.0) {
             const double cpu = cpuSeconds();
-            std::printf("%5.0f s  in %6.3f Msps  lost %llu  cpu %3.0f%%\n", std::chrono::duration<double>(now - begin).count(),
-                        (samples - lastSamples) / since / 1e6, static_cast<unsigned long long>(ring.dropped()),
-                        (cpu - lastCpu) / since * 100.0);
-            for (size_t i = 0; i < channels.size(); i++) channels[i]->report(static_cast<int>(i) + 1);
-            if (source && !source->statusNote().empty()) std::printf("         radio: %s\n", source->statusNote().c_str());
+            ots_get_radio_status(receiver, &radio);
+            std::printf("%5.0f s  in %6.3f Msps  lost %llu  cpu %3.0f%%%s\n", std::chrono::duration<double>(now - begin).count(),
+                        (radio.samples - lastSamples) / since / 1e6, static_cast<unsigned long long>(radio.lost_samples),
+                        (cpu - lastCpu) / since * 100.0, radio.receiving ? "" : "  NO SIGNAL FROM THE RADIO");
+            for (size_t i = 0; i < tallies.size(); i++) report(receiver, static_cast<int>(i), tallies[i]);
+            if (radio.note[0]) std::printf("         radio: %s\n", radio.note);
             lastPrint = now;
-            lastSamples = samples;
+            lastSamples = radio.samples;
             lastCpu = cpu;
         }
         if (o.seconds > 0 && std::chrono::duration<double>(now - begin).count() >= o.seconds) break;
@@ -434,13 +317,21 @@ int main(int argc, char** argv) {
 
     const double ran = std::chrono::duration<double>(Clock::now() - begin).count();
     const double load = (cpuSeconds() - firstCpu) / ran * 100.0;
-    if (source) source->stop();
-    printSpectrum(scanner, o.rate, o.centerMhz);
-    std::printf("Summary: %.0f s, input %.3f Msps, lost at the input %llu, cpu %.0f%% (100%% = one core)\n", ran, samples / ran / 1e6,
-                static_cast<unsigned long long>(ring.dropped()), load);
-    for (size_t i = 0; i < channels.size(); i++) {
-        channels[i]->summary(static_cast<int>(i) + 1);
-        channels[i]->stop();
+    printSpectrum(receiver, o.rate, o.centerMhz);
+    ots_get_radio_status(receiver, &radio);
+    std::printf("Summary: %.0f s, input %.3f Msps, lost at the input %llu, cpu %.0f%% (100%% = one core)\n", ran,
+                radio.samples / ran / 1e6, static_cast<unsigned long long>(radio.lost_samples), load);
+    for (size_t i = 0; i < tallies.size(); i++) {
+        ots_channel_status s;
+        ots_get_channel_status(receiver, static_cast<int>(i), &s);
+        std::printf("   #%zu %9.3f MHz %5.0f kS  udp %d  locked %d/%d  MER %.1f dB  packets %llu  CC %llu  lost samples %llu\n", i + 1,
+                    s.freq / 1e6, s.symbol_rate / 1e3, o.udpPort + static_cast<int>(i), tallies[i].locked, tallies[i].reports,
+                    tallies[i].locked ? tallies[i].merSum / tallies[i].locked : 0.0,
+                    static_cast<unsigned long long>(s.ts_packets), static_cast<unsigned long long>(s.ts_cc_errors),
+                    static_cast<unsigned long long>(s.lost_samples));
     }
+    outputs.clear();
+    ots_destroy(receiver);
+    WSACleanup();
     return 0;
 }

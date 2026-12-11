@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 DH1RK
+
+#include "ot_sdr.h"
+
+#include "dect2/common/ring.h"
+#include "dect2/dvbs/dvbs_rx.h"
+#include "dect2/engine/channelizer.h"
+#include "dect2/source/source.h"
+#include "dect2/tv/ts.h"
+#include "source/native_common.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace dect2;
+using Clock = std::chrono::steady_clock;
+using Block = std::shared_ptr<const std::vector<cf32>>;
+
+namespace {
+
+constexpr size_t kBlockSize = 65536;
+constexpr double kQueueSeconds = 0.5;       // signal that may wait for a slow channel before it is thrown away
+constexpr size_t kTsBufferBytes = 188 * 22000; // about 4 MB of transport stream may wait for the reader
+
+void copyText(char* to, size_t size, const std::string& from) {
+    const size_t n = std::min(size - 1, from.size());
+    std::memcpy(to, from.data(), n);
+    to[n] = 0;
+}
+
+// One receiver: takes the blocks of the capture, filters its channel out of them on its own thread
+// and decodes it. The transport stream waits in a buffer until it is read.
+class Channel {
+public:
+    Channel(double freq, double symbolRate, double captureRate, double centerFreq)
+        : freq_(freq), symbolRate_(symbolRate), maxQueue_(static_cast<size_t>(captureRate * kQueueSeconds / kBlockSize) + 1),
+          offsetHz_(freq - centerFreq),
+          // the receiver gets a rate with room around the carrier, never more than the capture has
+          channelRate_(std::min(captureRate, std::max(2e6, 3.0 * symbolRate))) {}
+    ~Channel() { close(); }
+
+    bool start(double captureRate, bool useGpu) {
+        if (!filter_.configure(captureRate, offsetHz_, channelRate_)) return false;
+        receiver_.setPacketCallback([this](const uint8_t* pk, size_t n, double secs) { packets(pk, n, secs); });
+        receiver_.configure(channelRate_);
+        receiver_.setSymbolRate(symbolRate_);
+        receiver_.setStandardHint(2);
+        if (!useGpu) receiver_.setComputeMode(0);
+        if (!receiver_.ready()) return false;
+        thread_ = std::thread([this] { run(); });
+        return true;
+    }
+
+    void push(const Block& block) {
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            if (queue_.size() >= maxQueue_) {
+                lost_ += queue_.front()->size();
+                queue_.pop_front();
+            }
+            queue_.push_back(block);
+        }
+        queueReady_.notify_one();
+    }
+
+    // Stops the threads and wakes a waiting reader.
+    void close() {
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            quit_ = true;
+        }
+        queueReady_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        receiver_.resetNow(); // the decoder threads stop before the buffer goes away
+        receiver_.setPacketCallback({});
+        {
+            std::lock_guard<std::mutex> lock(tsMutex_);
+            closed_ = true;
+        }
+        tsReady_.notify_all();
+    }
+
+    int read(uint8_t* buffer, int size, int timeoutMs) {
+        std::unique_lock<std::mutex> lock(tsMutex_);
+        tsReady_.wait_for(lock, std::chrono::milliseconds(std::max(0, timeoutMs)), [this] { return closed_ || !ts_.empty(); });
+        if (closed_) return -1;
+        const size_t n = std::min(ts_.size(), static_cast<size_t>(std::max(0, size))) / 188 * 188;
+        if (n) {
+            std::memcpy(buffer, ts_.data(), n);
+            ts_.erase(ts_.begin(), ts_.begin() + n);
+        }
+        return static_cast<int>(n);
+    }
+
+    void status(ots_channel_status& out) {
+        out.freq = freq_;
+        out.symbol_rate = symbolRate_;
+        out.active = 1;
+        out.lost_samples = lost_.load();
+        {
+            std::lock_guard<std::mutex> lock(telemetryMutex_);
+            DvbsTelemetry fresh;
+            if (receiver_.telemetry(fresh, telemetry_.seq)) telemetry_ = std::move(fresh);
+            out.state = telemetry_.state;
+            out.standard = telemetry_.standard;
+            out.mer_db = telemetry_.merDb;
+            out.carrier_snr_db = telemetry_.spectrumSnrDb;
+            out.carrier_offset_hz = telemetry_.cfoHz;
+            out.measured_symbol_rate = telemetry_.symbolRateSpectrum;
+            out.bitrate = telemetry_.netBitrate;
+            copyText(out.modulation, sizeof out.modulation, telemetry_.modulationName);
+            copyText(out.code_rate, sizeof out.code_rate, telemetry_.codeRate);
+        }
+        std::lock_guard<std::mutex> lock(tsMutex_);
+        const TsSnapshot snapshot = demux_.snapshot();
+        out.ts_packets = snapshot.totalPackets;
+        out.ts_cc_errors = snapshot.ccErrors;
+        out.ts_dropped_bytes = tsDropped_;
+        if (!snapshot.services.empty()) {
+            copyText(out.service, sizeof out.service, snapshot.services.front().name);
+            copyText(out.provider, sizeof out.provider, snapshot.services.front().provider);
+        }
+    }
+
+private:
+    void packets(const uint8_t* pk, size_t count, double secs) {
+        {
+            std::lock_guard<std::mutex> lock(tsMutex_);
+            for (size_t i = 0; i < count; i++) demux_.feed(pk + i * 188);
+            demux_.advance(secs);
+            ts_.insert(ts_.end(), pk, pk + count * 188);
+            if (ts_.size() > kTsBufferBytes) {
+                const size_t excess = (ts_.size() - kTsBufferBytes + 187) / 188 * 188;
+                ts_.erase(ts_.begin(), ts_.begin() + excess);
+                tsDropped_ += excess;
+            }
+        }
+        tsReady_.notify_all();
+    }
+
+    void run() {
+        std::vector<cf32> output;
+        for (;;) {
+            Block block;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex_);
+                queueReady_.wait(lock, [this] { return quit_ || !queue_.empty(); });
+                if (quit_) return;
+                block = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            output.clear();
+            filter_.process(block->data(), block->size(), output);
+            if (!output.empty()) receiver_.feed(output.data(), output.size());
+        }
+    }
+
+    const double freq_, symbolRate_;
+    const size_t maxQueue_;
+    const double offsetHz_, channelRate_;
+
+    ChannelFilter filter_;
+    DvbsReceiver receiver_;
+
+    std::mutex queueMutex_;
+    std::condition_variable queueReady_;
+    std::deque<Block> queue_;
+    std::atomic<uint64_t> lost_{0};
+    bool quit_ = false;
+    std::thread thread_;
+
+    std::mutex telemetryMutex_;
+    DvbsTelemetry telemetry_;
+
+    std::mutex tsMutex_;
+    std::condition_variable tsReady_;
+    std::vector<uint8_t> ts_;
+    uint64_t tsDropped_ = 0;
+    TsDemux demux_;
+    bool closed_ = false;
+};
+
+} // namespace
+
+struct ots_receiver {
+    ots_config config{};
+    double sampleRate = 0;
+    int sampleBits = 16;
+
+    IqRing ring{1u << 24};
+    std::unique_ptr<IqSource> source;
+    std::thread input;
+    std::atomic<bool> quit{false};
+
+    std::atomic<uint64_t> samples{0};
+    std::atomic<int64_t> lastBlockMs{0};
+
+    std::mutex spectrumMutex;
+    SpanScanner scanner;
+
+    std::mutex channelsMutex;
+    std::shared_ptr<Channel> channels[OTS_MAX_CHANNELS];
+    std::atomic<int> readers{0};
+
+    static int64_t nowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    }
+
+    std::shared_ptr<Channel> channel(int number) {
+        std::lock_guard<std::mutex> lock(channelsMutex);
+        return channels[number];
+    }
+
+    void dispatch(const std::shared_ptr<std::vector<cf32>>& block) {
+        samples += block->size();
+        lastBlockMs = nowMs();
+        {
+            std::lock_guard<std::mutex> lock(spectrumMutex);
+            scanner.feed(block->data(), block->size());
+        }
+        const Block shared = block;
+        std::lock_guard<std::mutex> lock(channelsMutex);
+        for (auto& c : channels)
+            if (c) c->push(shared);
+    }
+
+    void readRadio() {
+        while (!quit) {
+            if (!ring.waitData(kBlockSize, std::chrono::microseconds(100000))) continue;
+            auto block = std::make_shared<std::vector<cf32>>(kBlockSize);
+            block->resize(ring.read(block->data(), kBlockSize));
+            if (!block->empty()) dispatch(block);
+        }
+    }
+
+    bool open(std::string& error) {
+        sampleRate = config.sample_rate;
+        sampleBits = config.sample_bits == 8 ? 8 : 16;
+        scanner.configure(sampleRate);
+        if (!config.uri[0]) return true;
+
+        DeviceInfo device;
+        device.kind = DeviceInfo::Native;
+        device.board = "pluto";
+        device.name = "pluto";
+        device.nativeArgs = config.uri;
+
+        TuneSettings tune;
+        tune.centerHz = config.center_freq - config.lnb_lo;
+        tune.sampleRate = config.sample_rate;
+        tune.rateChosen = true;
+        tune.bandwidthMhz = config.sample_rate / 1e6;
+        if (config.gain_db >= 0) { tune.gainDb = config.gain_db; tune.radio["gainmode"] = "manual"; }
+        else tune.radio["gainmode"] = "slow_attack";
+        if (sampleBits == 8) tune.radio["iqformat"] = "cs8";
+
+        source = makeNativeSource(device);
+        if (!source || !source->start(tune, ring, error)) {
+            if (error.empty()) error = "no driver for this radio";
+            source.reset();
+            return false;
+        }
+        sampleRate = source->sampleRate();
+        if (std::abs(sampleRate - config.sample_rate) > 1.0) {
+            error = "the radio does not run at the sample rate that was asked for";
+            return false;
+        }
+        if (sampleBits == 8) {
+            // the driver offers the format only for the Tezuka firmware and else sends 16 bit
+            const DeviceInfo entry = native::plutoDevice(config.uri);
+            const bool offered = std::any_of(entry.settings.begin(), entry.settings.end(),
+                                             [](const RadioSetting& s) { return s.key == "iqformat"; });
+            if (!offered) sampleBits = 16;
+        }
+        input = std::thread([this] { readRadio(); });
+        return true;
+    }
+
+    ~ots_receiver() {
+        quit = true;
+        if (input.joinable()) input.join();
+        if (source) source->stop();
+        for (auto& c : channels)
+            if (c) c->close();
+        while (readers.load() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+};
+
+extern "C" {
+
+OTS_API int ots_api_version(void) { return OTS_API_VERSION; }
+
+OTS_API ots_receiver* ots_create(const ots_config* config, char* error, int error_size) {
+    std::string reason;
+    try {
+        if (!config || config->sample_rate <= 0) reason = "no configuration";
+        else {
+            auto receiver = std::make_unique<ots_receiver>();
+            receiver->config = *config;
+            receiver->config.uri[sizeof receiver->config.uri - 1] = 0;
+            if (receiver->open(reason)) return receiver.release();
+        }
+    } catch (const std::exception& e) {
+        reason = e.what();
+    } catch (...) {
+        reason = "unknown error";
+    }
+    if (error && error_size > 0) copyText(error, static_cast<size_t>(error_size), reason);
+    return nullptr;
+}
+
+OTS_API void ots_destroy(ots_receiver* receiver) { delete receiver; }
+
+OTS_API int ots_set_channel(ots_receiver* receiver, int channel, double freq, double symbol_rate) {
+    if (!receiver || channel < 0 || channel >= OTS_MAX_CHANNELS || symbol_rate < 0) return OTS_ERROR_ARGUMENT;
+    try {
+        std::shared_ptr<Channel> fresh;
+        if (symbol_rate > 0) {
+            if (std::abs(freq - receiver->config.center_freq) + symbol_rate * 1.35 / 2 > receiver->sampleRate / 2) return OTS_ERROR_WINDOW;
+            fresh = std::make_shared<Channel>(freq, symbol_rate, receiver->sampleRate, receiver->config.center_freq);
+            if (!fresh->start(receiver->sampleRate, receiver->config.use_gpu != 0)) return OTS_ERROR_RECEIVER;
+        }
+        std::shared_ptr<Channel> old;
+        {
+            std::lock_guard<std::mutex> lock(receiver->channelsMutex);
+            old = std::move(receiver->channels[channel]);
+            receiver->channels[channel] = std::move(fresh);
+        }
+        if (old) old->close();
+        return OTS_OK;
+    } catch (...) {
+        return OTS_ERROR_RECEIVER;
+    }
+}
+
+OTS_API int ots_read_ts(ots_receiver* receiver, int channel, uint8_t* buffer, int size, int timeout_ms) {
+    if (!receiver || channel < 0 || channel >= OTS_MAX_CHANNELS || !buffer || size < 188) return -1;
+    receiver->readers++;
+    int result = -1;
+    if (const std::shared_ptr<Channel> c = receiver->channel(channel)) result = c->read(buffer, size, timeout_ms);
+    receiver->readers--;
+    return result;
+}
+
+OTS_API int ots_get_channel_status(ots_receiver* receiver, int channel, ots_channel_status* status) {
+    if (!receiver || channel < 0 || channel >= OTS_MAX_CHANNELS || !status) return OTS_ERROR_ARGUMENT;
+    *status = ots_channel_status{};
+    if (const std::shared_ptr<Channel> c = receiver->channel(channel)) c->status(*status);
+    return OTS_OK;
+}
+
+OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status) {
+    if (!receiver || !status) return OTS_ERROR_ARGUMENT;
+    *status = ots_radio_status{};
+    status->sample_rate = receiver->sampleRate;
+    status->sample_bits = receiver->sampleBits;
+    status->samples = receiver->samples.load();
+    status->lost_samples = receiver->ring.dropped();
+    status->receiving = status->samples && ots_receiver::nowMs() - receiver->lastBlockMs.load() < 1000 ? 1 : 0;
+    if (receiver->source) copyText(status->note, sizeof status->note, receiver->source->statusNote());
+    return OTS_OK;
+}
+
+OTS_API int ots_get_spectrum(ots_receiver* receiver, float* db, int count, float* floor_db) {
+    if (!receiver || !db || count < OTS_SPECTRUM_BINS) return 0;
+    std::lock_guard<std::mutex> lock(receiver->spectrumMutex);
+    const std::vector<float> spectrum = receiver->scanner.spectrumDb();
+    if (spectrum.empty()) return 0;
+    std::copy(spectrum.begin(), spectrum.end(), db);
+    if (floor_db) *floor_db = static_cast<float>(receiver->scanner.floorDb());
+    return static_cast<int>(spectrum.size());
+}
+
+OTS_API int ots_feed(ots_receiver* receiver, const float* iq, int samples) {
+    if (!receiver || !iq || samples < 0 || receiver->config.uri[0]) return OTS_ERROR_ARGUMENT;
+    for (int done = 0; done < samples;) {
+        const size_t n = std::min(kBlockSize, static_cast<size_t>(samples - done));
+        auto block = std::make_shared<std::vector<cf32>>(n);
+        for (size_t i = 0; i < n; i++) (*block)[i] = cf32(iq[2 * (done + i)], iq[2 * (done + i) + 1]);
+        receiver->dispatch(block);
+        done += static_cast<int>(n);
+    }
+    return OTS_OK;
+}
+
+} // extern "C"
