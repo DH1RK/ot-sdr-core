@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 DH1RK
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "ot_sdr.h"
 
 #include "dect2/common/ring.h"
@@ -191,6 +197,23 @@ private:
     bool closed_ = false;
 };
 
+// The driver loads libiio by its name. Loading it first with its full path takes it, and what it needs,
+// from the folder of this library, wherever the program that uses the library is.
+void loadRadioLibrary() {
+#ifdef _WIN32
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&loadRadioLibrary), &self))
+        return;
+    std::wstring path(32768, 0);
+    path.resize(GetModuleFileNameW(self, &path[0], static_cast<DWORD>(path.size())));
+    const size_t slash = path.find_last_of(L'\\');
+    if (slash == std::wstring::npos) return;
+    path.resize(slash + 1);
+    LoadLibraryExW((path + L"libiio.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+#endif
+}
+
 } // namespace
 
 struct ots_receiver {
@@ -249,6 +272,7 @@ struct ots_receiver {
         sampleBits = config.sample_bits == 8 ? 8 : 16;
         scanner.configure(sampleRate);
         if (!config.uri[0]) return true;
+        loadRadioLibrary();
 
         DeviceInfo device;
         device.kind = DeviceInfo::Native;
@@ -265,7 +289,7 @@ struct ots_receiver {
         else tune.radio["gainmode"] = "slow_attack";
         if (sampleBits == 8) tune.radio["iqformat"] = "cs8";
 
-        source = makeNativeSource(device);
+        source = native::makePluto(device);
         if (!source || !source->start(tune, ring, error)) {
             if (error.empty()) error = "no driver for this radio";
             source.reset();
