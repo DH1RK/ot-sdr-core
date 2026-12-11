@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
 // Copyright (C) 2026 DH1RK
+// Additional attribution term under section 7(b) of the GNU GPL v3: see ot/ADDITIONAL-TERMS.md.
 //
 // The few functions that the receiver chain of ot_sdr.dll needs out of large OnAir source files
 // (source.cpp, tx_control.cpp, dvbs_gen.cpp). Defining them here keeps the linker from pulling in

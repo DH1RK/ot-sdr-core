@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 DH1RK
+ * Additional attribution term under section 7(b) of the GNU GPL v3: see ot/ADDITIONAL-TERMS.md.
  *
  * ot_sdr.dll: several DVB-S2 receivers on one wide capture of a PlutoSDR compatible radio, built on
  * the OnAir core. The C interface that OpenTuner loads (DH1RK/open_tuner #322).

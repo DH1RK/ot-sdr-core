@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 DH1RK
+// Additional attribution term under section 7(b) of the GNU GPL v3: see ot/ADDITIONAL-TERMS.md.
 //
 // ot_probe: receive several DVB-S2 channels out of one wide capture with ot_sdr.dll and send each
 // transport stream by UDP. Trial and test program of the library (DH1RK/open_tuner #322).
