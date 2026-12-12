@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 4
+#define OTS_API_VERSION 5
 #define OTS_MAX_CHANNELS 8
 #define OTS_SPECTRUM_BINS 4096
 
@@ -85,6 +85,15 @@ typedef struct ots_channel_status {
     char provider[64];
     float pre_fec_ber;           /* bit error rate before the error correction (estimate), -1: not known */
     float level_dbfs;            /* power in the channel filter (about 3 x the symbol rate, with the noise in it) in dB relative to full scale, -200: none yet */
+    float ldpc_iter_avg;         /* DVB-S2: average LDPC iterations per frame (recent) */
+    float lock_seconds;          /* seconds since the transport stream lock was gained, 0: no lock */
+    uint64_t blocks_ok;          /* FEC frames (DVB-S2) or Reed-Solomon packets (DVB-S) decoded well and badly since the start */
+    uint64_t blocks_bad;
+    uint64_t bch_ok;             /* DVB-S2 BCH decoder: frames fixed or clean / not decodable */
+    uint64_t bch_bad;
+    uint64_t rs_corrected;       /* DVB-S Reed-Solomon packets that needed a correction / could not be corrected */
+    uint64_t rs_failed;
+    uint64_t ts_packets_bad;     /* transport stream packets that carry the transport error indicator */
 } ots_channel_status;
 
 OTS_API int ots_api_version(void);
@@ -106,6 +115,10 @@ OTS_API int ots_read_ts(ots_receiver* receiver, int channel, uint8_t* buffer, in
 
 OTS_API int ots_get_channel_status(ots_receiver* receiver, int channel, ots_channel_status* status);
 OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status);
+
+/* The recent symbols of a channel after carrier recovery (unit mean power) as interleaved I, Q floats, at most max_points of them.
+ * Returns the number of points, 0 when the channel is off or has none. */
+OTS_API int ots_get_constellation(ots_receiver* receiver, int channel, float* iq, int max_points);
 
 /* Changes the gain while the receiver runs: gain_db >= 0 sets it by hand (dB), below 0 gives the control to the radio's AGC. */
 OTS_API int ots_set_gain(ots_receiver* receiver, double gain_db);

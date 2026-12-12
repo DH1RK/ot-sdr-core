@@ -59,6 +59,21 @@ public:
 
     void setStandard(int standard) { receiver_.setStandardHint(standard); }
 
+    // the recent symbols of the last telemetry (refreshed with every status poll), thinned to at most maxPoints
+    int constellation(float* iq, int maxPoints) {
+        std::lock_guard<std::mutex> lock(telemetryMutex_);
+        const size_t n = telemetry_.cells.size();
+        if (n == 0 || maxPoints <= 0) return 0;
+        const size_t step = (n + static_cast<size_t>(maxPoints) - 1) / static_cast<size_t>(maxPoints);
+        int out = 0;
+        for (size_t i = 0; i < n && out < maxPoints; i += step) {
+            iq[out * 2] = telemetry_.cells[i].real();
+            iq[out * 2 + 1] = telemetry_.cells[i].imag();
+            out++;
+        }
+        return out;
+    }
+
     bool start(double captureRate, bool useGpu, int standard) {
         if (!filter_.configure(captureRate, offsetHz_, channelRate_)) return false;
         receiver_.setPacketCallback([this](const uint8_t* pk, size_t n, double secs) { packets(pk, n, secs); });
@@ -127,8 +142,18 @@ public:
             out.carrier_snr_db = telemetry_.spectrumSnrDb;
             out.pre_fec_ber = telemetry_.preFecBer;
             out.level_dbfs = levelDbfs_.load();
+            out.ldpc_iter_avg = telemetry_.ldpcIterAvg;
+            out.lock_seconds = static_cast<float>(telemetry_.secsSinceLock);
+            out.blocks_ok = telemetry_.blocksOk;
+            out.blocks_bad = telemetry_.blocksBad;
+            out.bch_ok = telemetry_.bchOk;
+            out.bch_bad = telemetry_.bchBad;
+            out.rs_corrected = telemetry_.rsCorrected;
+            out.rs_failed = telemetry_.rsFailed;
+            out.ts_packets_bad = telemetry_.packetsBad;
             out.carrier_offset_hz = telemetry_.cfoHz;
-            out.measured_symbol_rate = telemetry_.symbolRateSpectrum;
+            // what the timing loop settled on is exact, the width of the spectrum is an estimate
+            out.measured_symbol_rate = telemetry_.symbolRateLoop > 0 ? telemetry_.symbolRateLoop : telemetry_.symbolRateSpectrum;
             out.bitrate = telemetry_.netBitrate;
             copyText(out.modulation, sizeof out.modulation, telemetry_.modulationName);
             copyText(out.code_rate, sizeof out.code_rate, telemetry_.codeRate);
@@ -443,6 +468,12 @@ OTS_API int ots_get_channel_status(ots_receiver* receiver, int channel, ots_chan
     *status = ots_channel_status{};
     if (const std::shared_ptr<Channel> c = receiver->channel(channel)) c->status(*status);
     return OTS_OK;
+}
+
+OTS_API int ots_get_constellation(ots_receiver* receiver, int channel, float* iq, int max_points) {
+    if (!receiver || channel < 0 || channel >= OTS_MAX_CHANNELS || !iq) return 0;
+    if (const std::shared_ptr<Channel> c = receiver->channel(channel)) return c->constellation(iq, max_points);
+    return 0;
 }
 
 OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status) {
