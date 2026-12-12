@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 3
+#define OTS_API_VERSION 4
 #define OTS_MAX_CHANNELS 8
 #define OTS_SPECTRUM_BINS 4096
 
@@ -95,6 +95,10 @@ OTS_API void ots_destroy(ots_receiver* receiver);
 
 /* Sets up channel 0 .. OTS_MAX_CHANNELS - 1 and starts it from scratch; symbol_rate 0 switches it off. */
 OTS_API int ots_set_channel(ots_receiver* receiver, int channel, double freq, double symbol_rate);
+
+/* Which standard channel 0 .. OTS_MAX_CHANNELS - 1 searches: 0 automatic, 1 DVB-S only, 2 DVB-S2 only (the default). Takes effect at once on a
+ * running channel and stays for the channels ots_set_channel starts later. */
+OTS_API int ots_set_standard(ots_receiver* receiver, int channel, int standard);
 
 /* Waits up to timeout_ms for transport stream data of a channel and copies whole 188 byte packets.
  * Returns the number of bytes, 0 when nothing came in time, -1 when the channel is off. */

@@ -57,12 +57,14 @@ public:
           channelRate_(std::min(captureRate, std::max(2e6, 3.0 * symbolRate))) {}
     ~Channel() { close(); }
 
-    bool start(double captureRate, bool useGpu) {
+    void setStandard(int standard) { receiver_.setStandardHint(standard); }
+
+    bool start(double captureRate, bool useGpu, int standard) {
         if (!filter_.configure(captureRate, offsetHz_, channelRate_)) return false;
         receiver_.setPacketCallback([this](const uint8_t* pk, size_t n, double secs) { packets(pk, n, secs); });
         receiver_.configure(channelRate_);
         receiver_.setSymbolRate(symbolRate_);
-        receiver_.setStandardHint(2);
+        receiver_.setStandardHint(standard);
         if (!useGpu) receiver_.setComputeMode(0);
         if (!receiver_.ready()) return false;
         thread_ = std::thread([this] { run(); });
@@ -238,6 +240,8 @@ void loadRadioLibrary() {
 
 struct ots_receiver {
     ots_config config{};
+    std::atomic<int> standard[OTS_MAX_CHANNELS];     // the standard each channel searches (#336), DVB-S2 until set
+    ots_receiver() { for (auto& s : standard) s = 2; }
     double sampleRate = 0;
     int sampleBits = 16;
 
@@ -403,7 +407,7 @@ OTS_API int ots_set_channel(ots_receiver* receiver, int channel, double freq, do
         if (symbol_rate > 0) {
             if (std::abs(freq - receiver->config.center_freq) + symbol_rate * 1.35 / 2 > receiver->sampleRate / 2) return OTS_ERROR_WINDOW;
             fresh = std::make_shared<Channel>(freq, symbol_rate, receiver->sampleRate, receiver->config.center_freq);
-            if (!fresh->start(receiver->sampleRate, receiver->config.use_gpu != 0)) return OTS_ERROR_RECEIVER;
+            if (!fresh->start(receiver->sampleRate, receiver->config.use_gpu != 0, receiver->standard[channel])) return OTS_ERROR_RECEIVER;
         }
         std::shared_ptr<Channel> old;
         {
@@ -416,6 +420,13 @@ OTS_API int ots_set_channel(ots_receiver* receiver, int channel, double freq, do
     } catch (...) {
         return OTS_ERROR_RECEIVER;
     }
+}
+
+OTS_API int ots_set_standard(ots_receiver* receiver, int channel, int standard) {
+    if (!receiver || channel < 0 || channel >= OTS_MAX_CHANNELS || standard < 0 || standard > 2) return OTS_ERROR_ARGUMENT;
+    receiver->standard[channel] = standard;
+    if (const std::shared_ptr<Channel> c = receiver->channel(channel)) c->setStandard(standard);
+    return OTS_OK;
 }
 
 OTS_API int ots_read_ts(ots_receiver* receiver, int channel, uint8_t* buffer, int size, int timeout_ms) {
