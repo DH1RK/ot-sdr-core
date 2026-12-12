@@ -123,6 +123,8 @@ public:
             out.standard = telemetry_.standard;
             out.mer_db = telemetry_.merDb;
             out.carrier_snr_db = telemetry_.spectrumSnrDb;
+            out.pre_fec_ber = telemetry_.preFecBer;
+            out.level_dbfs = levelDbfs_.load();
             out.carrier_offset_hz = telemetry_.cfoHz;
             out.measured_symbol_rate = telemetry_.symbolRateSpectrum;
             out.bitrate = telemetry_.netBitrate;
@@ -156,6 +158,17 @@ private:
         tsReady_.notify_all();
     }
 
+    // The mean power of the filtered channel over about a quarter of a second (0 dBFS = a full scale carrier, |x| = 1)
+    void measureLevel(const std::vector<cf32>& samples) {
+        for (const cf32& s : samples) levelSum_ += static_cast<double>(s.real()) * s.real() + static_cast<double>(s.imag()) * s.imag();
+        levelCount_ += samples.size();
+        if (levelCount_ >= static_cast<uint64_t>(channelRate_ / 4)) {
+            levelDbfs_ = static_cast<float>(10.0 * std::log10(levelSum_ / static_cast<double>(levelCount_) + 1e-20));
+            levelSum_ = 0;
+            levelCount_ = 0;
+        }
+    }
+
     void run() {
         std::vector<cf32> output;
         for (;;) {
@@ -169,7 +182,10 @@ private:
             }
             output.clear();
             filter_.process(block->data(), block->size(), output);
-            if (!output.empty()) receiver_.feed(output.data(), output.size());
+            if (!output.empty()) {
+                measureLevel(output);
+                receiver_.feed(output.data(), output.size());
+            }
         }
     }
 
@@ -184,6 +200,9 @@ private:
     std::condition_variable queueReady_;
     std::deque<Block> queue_;
     std::atomic<uint64_t> lost_{0};
+    std::atomic<float> levelDbfs_{-200.f};      // the level of the channel (#336), written by the channel thread
+    double levelSum_ = 0;
+    uint64_t levelCount_ = 0;
     bool quit_ = false;
     std::thread thread_;
 

@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 2
+#define OTS_API_VERSION 3
 #define OTS_MAX_CHANNELS 8
 #define OTS_SPECTRUM_BINS 4096
 
@@ -83,6 +83,8 @@ typedef struct ots_channel_status {
     char code_rate[16];          /* "2/3", ... */
     char service[64];            /* name of the first service, UTF-8 */
     char provider[64];
+    float pre_fec_ber;           /* bit error rate before the error correction (estimate), -1: not known */
+    float level_dbfs;            /* power in the channel filter (about 3 x the symbol rate, with the noise in it) in dB relative to full scale, -200: none yet */
 } ots_channel_status;
 
 OTS_API int ots_api_version(void);
