@@ -226,6 +226,10 @@ public:
     // samples cannot show it (calibrated floats after the radio's own filter: a strong signal outside the stream clips the converter and
     // leaves no sample near full scale). The engine counts them as clipped for the gain meter. 0: the samples say it all.
     virtual uint64_t adcOverloadSamples() const { return 0; }
+    // The gain the radio runs at now in dB (its AGC changes it), -1000 = the driver cannot say.
+    virtual double currentGainDb() const { return -1000; }
+    // The manual gain range of the radio at its frequency in dB; false: the driver cannot say.
+    virtual bool gainRangeDb(double& lowDb, double& highDb) const { (void)lowDb; (void)highDb; return false; }
     // Fast-scan hooks (sweep::SweepSource forwards them): scanBegin once with the settings and the range of hop centres the scan visits,
     // retuneFast per hop (s.centerHz is the hop), scanEnd once. The defaults change nothing.
     virtual bool scanBegin(const TuneSettings&, double /*lowHz*/, double /*highHz*/, double /*stepHz*/) { return false; }   // true: the fast path is taken

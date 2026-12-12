@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 1
+#define OTS_API_VERSION 2
 #define OTS_MAX_CHANNELS 8
 #define OTS_SPECTRUM_BINS 4096
 
@@ -57,6 +57,11 @@ typedef struct ots_radio_status {
     int32_t sample_bits;   /* what the radio really sends */
     int32_t receiving;     /* 1: samples arrived within the last second */
     char note[256];        /* trouble reported by the driver, else empty */
+    float peak_dbfs;       /* the largest sample (I or Q) of the last second, dB relative to full scale, -200: none yet */
+    float gain_db;         /* the gain the radio runs at now (its AGC changes it), -1000: not known */
+    float gain_min_db;     /* the manual gain range of the radio, both 0 when it cannot say */
+    float gain_max_db;
+    uint64_t clipped_samples; /* samples at or near full scale since the start (the converter is overloaded) */
 } ots_radio_status;
 
 typedef struct ots_channel_status {
@@ -95,6 +100,9 @@ OTS_API int ots_read_ts(ots_receiver* receiver, int channel, uint8_t* buffer, in
 
 OTS_API int ots_get_channel_status(ots_receiver* receiver, int channel, ots_channel_status* status);
 OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status);
+
+/* Changes the gain while the receiver runs: gain_db >= 0 sets it by hand (dB), below 0 gives the control to the radio's AGC. */
+OTS_API int ots_set_gain(ots_receiver* receiver, double gain_db);
 
 /* The spectrum of the whole capture in dB relative to full scale, lowest frequency first.
  * count must be at least OTS_SPECTRUM_BINS. floor_db (may be NULL) gets the noise floor.

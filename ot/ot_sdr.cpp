@@ -230,6 +230,16 @@ struct ots_receiver {
     std::atomic<uint64_t> samples{0};
     std::atomic<int64_t> lastBlockMs{0};
 
+    // the level of the input (dispatch is called from one thread only): the peak of the last full second and the one that is running
+    static constexpr float kClipLevel = 0.98f;   // at or above: the converter is at its limit
+    std::atomic<float> peakLastSecond{0.f}, peakRunning{0.f};
+    std::atomic<int64_t> peakWindowStartMs{0};
+    std::atomic<uint64_t> clipped{0};
+    TuneSettings tune_;                          // what the radio was started with (the gain is changed in it, #325)
+    std::mutex tuneMutex;
+    std::atomic<double> gainDb{-1000};           // the last reading of the radio, refreshed about once a second
+    std::atomic<int64_t> gainReadMs{0};
+
     std::mutex spectrumMutex;
     SpanScanner scanner;
 
@@ -246,9 +256,28 @@ struct ots_receiver {
         return channels[number];
     }
 
+    void measureLevel(const cf32* x, size_t n, int64_t now) {
+        float peak = 0.f;
+        uint64_t clips = 0;
+        for (size_t i = 0; i < n; i++) {
+            const float a = std::max(std::fabs(x[i].real()), std::fabs(x[i].imag()));
+            if (a > peak) peak = a;
+            if (a >= kClipLevel) clips++;
+        }
+        if (clips) clipped += clips;
+        if (peak > peakRunning.load()) peakRunning = peak;
+        if (now - peakWindowStartMs.load() >= 1000) {
+            peakLastSecond = peakRunning.load();
+            peakRunning = 0.f;
+            peakWindowStartMs = now;
+        }
+    }
+
     void dispatch(const std::shared_ptr<std::vector<cf32>>& block) {
         samples += block->size();
-        lastBlockMs = nowMs();
+        const int64_t now = nowMs();
+        lastBlockMs = now;
+        measureLevel(block->data(), block->size(), now);
         {
             std::lock_guard<std::mutex> lock(spectrumMutex);
             scanner.feed(block->data(), block->size());
@@ -290,6 +319,7 @@ struct ots_receiver {
         else tune.radio["gainmode"] = "slow_attack";
         if (sampleBits == 8) tune.radio["iqformat"] = "cs8";
 
+        tune_ = tune;
         source = native::makePluto(device);
         if (!source || !source->start(tune, ring, error)) {
             if (error.empty()) error = "no driver for this radio";
@@ -394,6 +424,43 @@ OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* statu
     status->lost_samples = receiver->ring.dropped();
     status->receiving = status->samples && ots_receiver::nowMs() - receiver->lastBlockMs.load() < 1000 ? 1 : 0;
     if (receiver->source) copyText(status->note, sizeof status->note, receiver->source->statusNote());
+    {
+        const float peak = std::max(receiver->peakLastSecond.load(), receiver->peakRunning.load());
+        status->peak_dbfs = peak > 1e-6f ? 20.f * std::log10(peak) : -200.f;
+        status->clipped_samples = receiver->clipped.load() + (receiver->source ? receiver->source->adcOverloadSamples() : 0);
+        status->gain_db = -1000.f;
+        if (receiver->source) {
+            double lo = 0, hi = 0;
+            if (receiver->source->gainRangeDb(lo, hi)) {
+                status->gain_min_db = static_cast<float>(std::max(0.0, lo));
+                status->gain_max_db = static_cast<float>(hi);
+            }
+            // asking the radio costs a round trip over the network: about once a second
+            const int64_t now = ots_receiver::nowMs();
+            if (now - receiver->gainReadMs.load() >= 1000) {
+                receiver->gainReadMs = now;
+                receiver->gainDb = receiver->source->currentGainDb();
+            }
+            status->gain_db = static_cast<float>(receiver->gainDb.load());
+        }
+    }
+    return OTS_OK;
+}
+
+OTS_API int ots_set_gain(ots_receiver* receiver, double gain_db) {
+    if (!receiver || !receiver->source) return OTS_ERROR_ARGUMENT;
+    std::lock_guard<std::mutex> lock(receiver->tuneMutex);
+    TuneSettings tune = receiver->tune_;
+    if (gain_db >= 0) {
+        tune.gainDb = gain_db;
+        tune.radio["gainmode"] = "manual";
+    } else {
+        tune.radio["gainmode"] = "slow_attack";
+    }
+    std::string error;
+    if (!receiver->source->retune(tune, error)) return OTS_ERROR_RECEIVER;
+    receiver->tune_ = tune;
+    receiver->gainReadMs = 0;   // read the gain from the radio again at the next status
     return OTS_OK;
 }
 
