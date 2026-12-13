@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 5
+#define OTS_API_VERSION 6
 #define OTS_MAX_CHANNELS 8
 #define OTS_SPECTRUM_BINS 4096
 
@@ -94,6 +94,15 @@ typedef struct ots_channel_status {
     uint64_t rs_corrected;       /* DVB-S Reed-Solomon packets that needed a correction / could not be corrected */
     uint64_t rs_failed;
     uint64_t ts_packets_bad;     /* transport stream packets that carry the transport error indicator */
+    char signal_note[200];       /* plain text about the signal ("GSE stream: not converted", ...), empty: nothing to say */
+    int32_t frame_size;          /* DVB-S2: 0 not known, 1 normal, 2 short, 3 medium */
+    int32_t pilots;              /* DVB-S2: 1 with pilots */
+    float roll_off;              /* of the matched filter, 0: not known */
+    int32_t roll_off_source;     /* 0 assumed, 1 measured from the spectrum, 2 signalled in the stream */
+    int32_t inverted;            /* 1: the spectrum is turned around */
+    int32_t vcm;                 /* 1: the modcod changes from frame to frame (VCM or ACM) */
+    int32_t isi;                 /* DVB-S2 multiple streams: the stream that is decoded, -1 single stream or not known */
+    int32_t on_gpu;              /* 1: the last frames were error corrected on the graphics card */
 } ots_channel_status;
 
 OTS_API int ots_api_version(void);

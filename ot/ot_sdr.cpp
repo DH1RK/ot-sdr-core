@@ -151,6 +151,15 @@ public:
             out.rs_corrected = telemetry_.rsCorrected;
             out.rs_failed = telemetry_.rsFailed;
             out.ts_packets_bad = telemetry_.packetsBad;
+            copyText(out.signal_note, sizeof out.signal_note, telemetry_.signalNote);
+            out.frame_size = telemetry_.frameSize;
+            out.pilots = telemetry_.pilots ? 1 : 0;
+            out.roll_off = telemetry_.rollOff;
+            out.roll_off_source = telemetry_.rollOffSource;
+            out.inverted = telemetry_.inverted ? 1 : 0;
+            out.vcm = telemetry_.vcm ? 1 : 0;
+            out.isi = telemetry_.isi;
+            out.on_gpu = telemetry_.onGpu ? 1 : 0;
             out.carrier_offset_hz = telemetry_.cfoHz;
             // what the timing loop settled on is exact, the width of the spectrum is an estimate
             out.measured_symbol_rate = telemetry_.symbolRateLoop > 0 ? telemetry_.symbolRateLoop : telemetry_.symbolRateSpectrum;
