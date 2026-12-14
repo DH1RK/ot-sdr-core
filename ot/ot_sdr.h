@@ -29,8 +29,8 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 6
-#define OTS_MAX_CHANNELS 8
+#define OTS_API_VERSION 7
+#define OTS_MAX_CHANNELS 16
 #define OTS_SPECTRUM_BINS 4096
 
 #define OTS_OK 0
