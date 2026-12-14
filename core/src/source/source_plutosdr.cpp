@@ -289,6 +289,21 @@ public:
     }
     ~PlutoSource() override { stop(); }
 
+    bool gainRangeDb(double& lowDb, double& highDb) const override {
+        if (gainMax_ <= gainMin_) return false;
+        lowDb = gainMin_;
+        highDb = gainMax_;
+        return true;
+    }
+
+    double currentGainDb() const override {
+        IioApi::iio_channel* ch = rxCh_;
+        char v[64] = {0};
+        double g = 0;
+        if (ch && iio().channel_attr_read && iio().channel_attr_read(ch, "hardwaregain", v, sizeof v - 1) > 0 && sscanf(v, "%lf", &g) == 1) return g;
+        return -1000;
+    }
+
 protected:
     bool openDevice(const TuneSettings& s, std::string& err) override {
         if (iio().v1) { DIAG_ERROR(320896, "The installed libiio is version 1.x, which OnAir SDR does not support, so the PlutoSDR cannot be opened."); err = IioApi::kV1Msg; openFailure_ = OpenFailure::Final; return false; }
@@ -470,6 +485,8 @@ protected:
             char v[64] = {0};
             if (iio().channel_attr_read && iio().channel_attr_read(rxCh_, "hardwaregain_available", v, sizeof v - 1) > 0) rangeIn(v, gmin, gmax);
         }
+        gainMin_ = gmin;
+        gainMax_ = gmax;
         const double g = atten::plutoGainDb(s.gainDb, std::max(gmin, atten::minDb(atten::Radio::Pluto)), gmax);   // below 0 dB: the AD9361's lowest manual gain
         if (gainMode_ != "manual" && !gainMode_.empty()) return true;   // the radio's AGC sets the gain (hardwaregain is for manual mode only)
         if (dual_ && rxCh2_) {   // the second input has its own gain: "RX2 gain" (a negative value: the same as the first input, #398)
@@ -576,6 +593,7 @@ private:
     double loHz_ = 70e6, hiHz_ = 6e9;
     bool firOn_ = false;              // the decimating FIR was switched on by this source
     std::string gainMode_;            // the gain_control_mode written
+    double gainMin_ = -1, gainMax_ = -1;   // the manual gain range at the frequency set (dB), -1/-1 until it is read
     std::string fw_;                  // the firmware version the board reports ("" when it does not say)
     bool tezuka_ = false;             // the firmware is Tezuka
     bool cs8_ = false;                // streaming 8-bit samples (Tezuka only)
