@@ -68,7 +68,7 @@ struct AirspyApi {
         lib.opt(open_fd, "airspy_open_fd");
         if (ok && usbFdPlatform() && !open_fd) {   // Android without the descriptor entry point: it could only scan the bus, which it may not
             DIAG(447183, "The bundled libairspy has no airspy_open_fd entry point, so Airspy radios cannot be used on this phone.");
-            fprintf(stderr, "Airspy: the bundled libairspy has no airspy_open_fd: Airspy radios are not available on this phone\n");
+            diagLog("Airspy: the bundled libairspy has no airspy_open_fd: Airspy radios are not available on this phone\n");
             ok = false;
         }
         if (ok) ok = init() == 0;
@@ -205,7 +205,7 @@ protected:
             if (airspy().set_packing) {
                 const bool pack = radioOption(s, "packing", usbFdPlatform() ? "1" : "0") == "1";
                 const int rc = airspy().set_packing(dev_, pack ? 1 : 0);
-                if (rc != 0 && pack) { DIAG(580374, "The Airspy refused packed transfers with code %d, so the radio runs unpacked.", rc); fprintf(stderr, "Airspy: packed transfers refused (%d): running unpacked\n", rc); fflush(stderr); }
+                if (rc != 0 && pack) { DIAG(580374, "The Airspy refused packed transfers with code %d, so the radio runs unpacked.", rc); diagLog("Airspy: packed transfers refused (%d): running unpacked\n", rc); fflush(stderr); }
             }
             checkRate(s.sampleRate, err);
             if (!refused.empty()) err = refused + "; running at " + mspsText(rate_) + " Msps instead. Turn off \"10 Msps (unofficial)\" in the radio settings";
@@ -242,7 +242,7 @@ protected:
         bias_ = false;
         if (bad_) {   // a start that failed half way leaves the library in a state only airspy_close() can clear, and that is the call that crashes
             DIAG(640701, "The Airspy failed to start streaming earlier, so its handle is left open instead of closed to avoid a library crash.");
-            fprintf(stderr, "Airspy: the radio is given up (not closed: closing a handle that streamed can crash the library)\n");
+            diagLog("Airspy: the radio is given up (not closed: closing a handle that streamed can crash the library)\n");
             fflush(stderr);
         } else if (streamed_ && keepHandles()) {
             gIdle.push_back({dev_, serial_});
@@ -277,7 +277,7 @@ private:
         if (t->dropped_samples) {
             const uint64_t d = t->dropped_samples;
             self->libDropped_.fetch_add(d);
-            if (self->libDropEvents_.fetch_add(1) < 5) { fprintf(stderr, "Airspy: libairspy reports %llu samples dropped (transfer of %d)\n", (unsigned long long)d, t->sample_count); fflush(stderr); }
+            if (self->libDropEvents_.fetch_add(1) < 5) { diagLog("Airspy: libairspy reports %llu samples dropped (transfer of %d)\n", (unsigned long long)d, t->sample_count); fflush(stderr); }
             if (self->ring_) self->ring_->noteLost(d);   // counts as lost at the radio side in the status panel's sample loss
         }
         self->push(static_cast<const cf32*>(t->samples), (size_t)t->sample_count);   // float32 I/Q pairs = std::complex<float>
@@ -387,7 +387,7 @@ void listAirspy(std::vector<DeviceInfo>& out) {
             }
     }
     // in the log file as well: when a radio does not show up this says whether the library saw it (a negative number is a library error)
-    fprintf(stderr, "Airspy: the library lists %d radio(s)%s\n", found, found < 0 ? " (an error)" : "");
+    diagLog("Airspy: the library lists %d radio(s)%s\n", found, found < 0 ? " (an error)" : "");
     fflush(stderr);
     std::vector<DeviceInfo> list;
     for (uint64_t sn : serials) {

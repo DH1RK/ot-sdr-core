@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 8
+#define OTS_API_VERSION 9
 #define OTS_MAX_CHANNELS 16
 #define OTS_SPECTRUM_BINS 4096
 
@@ -64,6 +64,8 @@ typedef struct ots_radio_status {
     float gain_min_db;     /* the manual gain range of the radio, both 0 when it cannot say */
     float gain_max_db;
     uint64_t clipped_samples; /* samples at or near full scale since the start (the converter is overloaded) */
+    char device[160];      /* what the radio is (name, USB strings), empty: not known */
+    char detail[64];       /* more of it (the tuner chip), empty: not known */
 } ots_radio_status;
 
 typedef struct ots_channel_status {
@@ -126,6 +128,11 @@ OTS_API int ots_read_ts(ots_receiver* receiver, int channel, uint8_t* buffer, in
 
 OTS_API int ots_get_channel_status(ots_receiver* receiver, int channel, ots_channel_status* status);
 OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status);
+
+/* The log of the library (drivers, radio libraries): every line goes to the callback instead of stderr. A line of the detail level
+   starts with "[v] ". detail != 0 switches those lines on. Call before ots_create; a NULL callback goes back to stderr. */
+typedef void (*ots_log_callback)(const char* line);
+OTS_API void ots_set_log(ots_log_callback callback, int detail);
 
 /* The recent symbols of a channel after carrier recovery (unit mean power) as interleaved I, Q floats, at most max_points of them.
  * Returns the number of points, 0 when the channel is off or has none. */

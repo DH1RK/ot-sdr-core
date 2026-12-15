@@ -10,6 +10,7 @@
 
 #include "ot_sdr.h"
 
+#include "dect2/common/diag.h"
 #include "dect2/common/ring.h"
 #include "dect2/dvbs/dvbs_rx.h"
 #include "dect2/engine/channelizer.h"
@@ -542,6 +543,14 @@ OTS_API int ots_get_constellation(ots_receiver* receiver, int channel, float* iq
     return 0;
 }
 
+static ots_log_callback gLogCallback = nullptr;
+OTS_API void ots_set_log(ots_log_callback callback, int detail) {
+    gLogCallback = callback;
+    dect2::diag::setDebug(detail != 0);
+    if (!callback) { dect2::setDiagSink(nullptr); return; }
+    dect2::setDiagSink([](const std::string& line) { if (gLogCallback) gLogCallback(line.c_str()); });
+}
+
 OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status) {
     if (!receiver || !status) return OTS_ERROR_ARGUMENT;
     *status = ots_radio_status{};
@@ -555,6 +564,10 @@ OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* statu
         const float peak = std::max(receiver->peakLastSecond.load(), receiver->peakRunning.load());
         status->peak_dbfs = peak > 1e-6f ? 20.f * std::log10(peak) : -200.f;
         status->clipped_samples = receiver->clipped.load() + (receiver->source ? receiver->source->adcOverloadSamples() : 0);
+        if (receiver->source) {
+            copyText(status->device, sizeof status->device, receiver->source->deviceInfo());
+            copyText(status->detail, sizeof status->detail, receiver->source->deviceDetail());
+        }
         status->gain_db = -1000.f;
         if (receiver->source) {
             double lo = 0, hi = 0;

@@ -66,16 +66,16 @@ struct DynLib {
             return false;
         }
         // The outcome always goes to the log (stderr; onair.log on Windows): when a radio does not show up, this says which library was used or why none was
-        for (const auto& n : names) if (tryOpen(n)) { fprintf(stderr, "radio library: %s\n", n.c_str()); fflush(stderr); return true; }
+        for (const auto& n : names) if (tryOpen(n)) { diagLog("radio library: %s\n", n.c_str()); fflush(stderr); return true; }
 #if defined(__APPLE__)
         // a bare name is looked up in /usr/local/lib and /usr/lib only: Homebrew on Apple silicon installs to /opt/homebrew/lib
         for (const auto& n : names) {
             if (n.find('/') != std::string::npos) continue;
             for (const char* dir : {"/opt/homebrew/lib/", "/usr/local/lib/"})
-                if (tryOpen(dir + n)) { fprintf(stderr, "radio library: %s%s\n", dir, n.c_str()); fflush(stderr); return true; }
+                if (tryOpen(dir + n)) { diagLog("radio library: %s%s\n", dir, n.c_str()); fflush(stderr); return true; }
         }
 #endif
-        if (!names.empty()) { fprintf(stderr, "radio library not found: %s\n", base(names.back()).c_str()); fflush(stderr); }
+        if (!names.empty()) { { std::string all; for (const auto& n : names) all += (all.empty() ? "" : ", ") + n; diagLog("radio library not found (tried %s): it has to be in the folder of the receiver library (otsdr) or on the search path\n", all.c_str()); } fflush(stderr); }
         return false;
     }
     // a function the driver cannot work without: when it is missing, the log says so (once per library), since the radio then silently
@@ -84,7 +84,7 @@ struct DynLib {
         fn = reinterpret_cast<F>(sym(name));
         if (!fn && h && !warned_) {
             warned_ = true;
-            fprintf(stderr, "radio library %s lacks %s (too old, or another library with the same name): %s radio disabled\n", path.c_str(), name, stem().c_str());
+            diagLog("radio library %s lacks %s (too old, or another library with the same name): %s radio disabled\n", path.c_str(), name, stem().c_str());
             fflush(stderr);
         }
         return fn != nullptr;
@@ -117,7 +117,7 @@ private:
         const bool full = n.find('\\') != std::string::npos || n.find('/') != std::string::npos;
         h = full ? (void*)LoadLibraryExA(n.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH) : (void*)LoadLibraryA(n.c_str());
         if (!h && full && GetFileAttributesA(n.c_str()) != INVALID_FILE_ATTRIBUTES) {   // the file is there but does not load: a library it needs is missing, or it was blocked
-            fprintf(stderr, "radio library %s is there but does not load (Windows error %lu)\n", n.c_str(), (unsigned long)GetLastError());
+            diagLog("radio library %s is there but does not load (Windows error %lu)\n", n.c_str(), (unsigned long)GetLastError());
             fflush(stderr);
         }
 #else
@@ -439,7 +439,7 @@ public:
             if (openDevice(s, e)) { err = e; break; }   // (e may carry a warning, such as a lower sample rate)
             closeDevice();
             if (attempt >= kOpenRetries || !openRetryable(e)) { err = e; return false; }
-            fprintf(stderr, "radio did not open (%s): trying again (%d of %d)\n", e.c_str(), attempt + 1, kOpenRetries);
+            diagLog("radio did not open (%s): trying again (%d of %d)\n", e.c_str(), attempt + 1, kOpenRetries);
             fflush(stderr);
             std::this_thread::sleep_for(std::chrono::milliseconds(kOpenRetryMs));
         }

@@ -277,7 +277,7 @@ public:
         std::string ownErr;
         if (!getenv("DECT2_LIBHACKRF") && radioOption(s, "specan_sweep").empty()) {   // the sweep needs libhackrf
             auto u = makeUsbHackrfSource(serial_);
-            if (u->start(s, ring, ownErr)) { impl_ = std::move(u); if (getenv("DECT2_DEBUG")) fprintf(stderr, "HackRF: own USB driver\n"); return true; }
+            if (u->start(s, ring, ownErr)) { impl_ = std::move(u); if (getenv("DECT2_DEBUG")) diagLog("HackRF: own USB driver\n"); return true; }
             if (getenv("DECT2_DEBUG")) fprintf(stderr, "HackRF: own USB driver failed (%s), trying libhackrf\n", ownErr.c_str());
         }
         auto l = std::make_unique<HackrfSource>(serial_);
@@ -291,6 +291,8 @@ public:
     double sampleRate() const override { return impl_ ? impl_->sampleRate() : 0; }
     bool realtimeHardware() const override { return true; }
     std::string statusNote() const override { return impl_ ? impl_->statusNote() : std::string(); }
+    std::string deviceInfo() const override { return impl_ ? impl_->deviceInfo() : std::string(); }
+    std::string deviceDetail() const override { return impl_ ? impl_->deviceDetail() : std::string(); }
 private:
     std::string serial_;
     std::unique_ptr<IqSource> impl_;
