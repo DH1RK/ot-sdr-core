@@ -768,6 +768,7 @@ void listSdrplay(std::vector<DeviceInfo>& out) {
 }
 
 std::unique_ptr<IqSource> makeSdrplay(const DeviceInfo& d) {
+    if (!sdrplayApi().ok) return nullptr;   // the SDRplay API is not installed
     return std::make_unique<SdrplaySource>(d.nativeArgs, d);
 }
 

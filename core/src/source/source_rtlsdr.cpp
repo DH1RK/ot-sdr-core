@@ -573,6 +573,7 @@ void listRtl(std::vector<DeviceInfo>& out) {
 }
 
 std::unique_ptr<IqSource> makeRtl(const DeviceInfo& d) {
+    if (!rtl().ok) return nullptr;   // librtlsdr is not there: the driver would call functions that are not loaded
     return std::make_unique<RtlSource>((uint32_t)strtoul(d.nativeArgs.c_str(), nullptr, 10), d.serial);
 }
 

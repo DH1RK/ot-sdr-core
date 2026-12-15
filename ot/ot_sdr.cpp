@@ -398,7 +398,7 @@ struct ots_receiver {
         tune_ = tune;
         source = makeSource(board, device);
         if (!source || !source->start(tune, ring, error)) {
-            if (error.empty()) error = "no driver for this kind of radio: " + board;
+            if (error.empty()) error = "the driver of this radio is not available (its library is missing, see the log): " + board;
             source.reset();
             return false;
         }

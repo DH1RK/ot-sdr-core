@@ -447,6 +447,7 @@ void listAirspy(std::vector<DeviceInfo>& out) {
 }
 
 std::unique_ptr<IqSource> makeAirspy(const DeviceInfo& d) {
+    if (!airspy().ok) return nullptr;   // the library is not there
     return std::make_unique<AirspySource>((uint64_t)strtoull(d.nativeArgs.c_str(), nullptr, 10));
 }
 
