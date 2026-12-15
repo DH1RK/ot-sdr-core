@@ -203,7 +203,7 @@ protected:
             // An R2 at 10 Msps sends about 40 MB/s over USB: the very limit of a USB 2 link, which a phone's port is. Packed 12-bit transfers need 30 MB/s.
             // On by default on a phone (descriptor from the system), off on a computer, "packing" in the radio settings overrides; a library without the call goes without.
             if (airspy().set_packing) {
-                const bool pack = radioOption(s, "packing", usbFdPlatform() ? "1" : "0") == "1";
+                const bool pack = radioOption(s, "packing", (usbFdPlatform() || pick >= 9.9e6) ? "1" : "0") == "1";   // 10 Msps: 40 MB/s does not fit a USB 2 link without it
                 const int rc = airspy().set_packing(dev_, pack ? 1 : 0);
                 if (rc != 0 && pack) { DIAG(580374, "The Airspy refused packed transfers with code %d, so the radio runs unpacked.", rc); diagLog("Airspy: packed transfers refused (%d): running unpacked\n", rc); fflush(stderr); }
             }

@@ -74,6 +74,17 @@ TxHwPlan plutoTxPlan(const TxTune&, double, TxHwRange, double) {
     return plan;
 }
 
+bool txHwApply(const TxHwPlan&, TxHwOps&, bool, std::string& err) {
+    err = "transmitting is not part of this library";
+    return false;
+}
+
+TxHwPlan hackrfTxPlan(const TxTune&) {
+    TxHwPlan plan;
+    plan.err = "transmitting is not part of this library";
+    return plan;
+}
+
 namespace dvbs {
 
 // root raised cosine pulse at time t (in symbols) with roll-off a

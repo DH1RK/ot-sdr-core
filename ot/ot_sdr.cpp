@@ -277,12 +277,26 @@ void loadRadioLibrary() {
 } // namespace
 
 // The radios ot_sdr offers. Only these drivers are linked in: makeNativeSource() would pull in every driver of OnAir, with FFmpeg and HackRF.
+namespace dect2 { std::unique_ptr<IqSource> makeUsbHackrfSource(const std::string& serial); }
+
+// A HackRF has two stages, not one gain: the LNA (0 to 40 dB in steps of 8) and the VGA (0 to 62 dB in steps of 2). One total gain of 0 to 102 dB is
+// split so that the LNA, which costs the least noise, takes its share first (about 2/5 of the total), the VGA the rest. The amplifier stays off.
+static constexpr double kHackrfMaxGainDb = 102;
+static void splitHackrfGain(double totalDb, TuneSettings& tune) {
+    const double total = std::min(kHackrfMaxGainDb, std::max(0.0, totalDb));
+    const int lna = std::min(40, 8 * (int)std::lround(total * 0.4 / 8));
+    tune.lnaDb = lna;
+    tune.vgaDb = std::min(62, 2 * (int)std::lround((total - lna) / 2));
+    tune.ampOn = false;
+}
+
 static std::unique_ptr<IqSource> makeSource(const std::string& board, const DeviceInfo& device) {
     if (board == "pluto") return native::makePluto(device);
     if (board == "rtlsdr") return native::makeRtl(device);
     if (board == "rtltcp") return native::makeRtlTcp(device);
     if (board == "sdrplay") return native::makeSdrplay(device);
     if (board == "airspy") return native::makeAirspy(device);
+    if (board == "hackrf") return makeUsbHackrfSource(device.nativeArgs);   // our own USB driver, no libhackrf
     return nullptr;
 }
 
@@ -390,7 +404,7 @@ struct ots_receiver {
         tune.sampleRate = config.sample_rate;
         tune.rateChosen = true;
         tune.bandwidthMhz = config.sample_rate / 1e6;
-        if (config.gain_db >= 0) tune.gainDb = config.gain_db;
+        if (config.gain_db >= 0) { tune.gainDb = config.gain_db; if (board == "hackrf") splitHackrfGain(config.gain_db, tune); }
         if (pluto) {   // the settings of the PlutoSDR driver; the other drivers keep their own defaults for them
             tune.radio["gainmode"] = config.gain_db >= 0 ? "manual" : "slow_attack";
             if (sampleBits == 8) tune.radio["iqformat"] = "cs8";
@@ -574,6 +588,9 @@ OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* statu
             if (receiver->source->gainRangeDb(lo, hi)) {
                 status->gain_min_db = static_cast<float>(std::max(0.0, lo));
                 status->gain_max_db = static_cast<float>(hi);
+            } else if (std::string(receiver->config.radio) == "hackrf") {
+                status->gain_min_db = 0;
+                status->gain_max_db = static_cast<float>(kHackrfMaxGainDb);
             }
             // asking the radio costs a round trip over the network: about once a second
             const int64_t now = ots_receiver::nowMs();
@@ -582,6 +599,7 @@ OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* statu
                 receiver->gainDb = receiver->source->currentGainDb();
             }
             status->gain_db = static_cast<float>(receiver->gainDb.load());
+            if (status->gain_db < -999 && std::string(receiver->config.radio) == "hackrf") status->gain_db = static_cast<float>(receiver->tune_.gainDb);   // it cannot be read back
         }
     }
     return OTS_OK;
@@ -593,6 +611,7 @@ OTS_API int ots_set_gain(ots_receiver* receiver, double gain_db) {
     TuneSettings tune = receiver->tune_;
     if (gain_db >= 0) {
         tune.gainDb = gain_db;
+        if (receiver->config.radio[0] && std::string(receiver->config.radio) == "hackrf") splitHackrfGain(gain_db, tune);
         tune.radio["gainmode"] = "manual";
     } else {
         tune.radio["gainmode"] = "slow_attack";
