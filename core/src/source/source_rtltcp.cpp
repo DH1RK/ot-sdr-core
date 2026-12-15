@@ -112,6 +112,8 @@ class RtlTcpSource : public NativeSource {
 public:
     explicit RtlTcpSource(std::string addr) : addr_(std::move(addr)) {}
     ~RtlTcpSource() override { stop(); }
+    std::string deviceInfo() const override { std::lock_guard<std::mutex> l(infoMu_); return devInfo_; }
+    std::string deviceDetail() const override { std::lock_guard<std::mutex> l(infoMu_); return devDetail_; }
 
 protected:
     bool openDevice(const TuneSettings& s, std::string& err) override {
@@ -140,17 +142,22 @@ protected:
         gains_ = tunerGains(tuner_);
         local_ = isLoopbackHost(host);
         sockRecvTimeout(sock_, kStallMs);
-        if (detected_) fprintf(stderr, "rtl_tcp: connected to %s (\"%s\", tuner type %d, %u gains): not an RTL-SDR, any rate up to 20 Msps\n", addr_.c_str(),
+        if (detected_) diagLog("rtl_tcp: connected to %s (\"%s\", tuner type %d, %u gains): not an RTL-SDR, any rate up to 20 Msps\n", addr_.c_str(),
                                magic.c_str(), tuner_, (unsigned)nGains);
-        else fprintf(stderr, "rtl_tcp: connected to %s (%s, %u gains)\n", addr_.c_str(), tunerName(tuner_).c_str(), (unsigned)nGains);
+        else diagLog("rtl_tcp: connected to %s (%s, %u gains)\n", addr_.c_str(), tunerName(tuner_).c_str(), (unsigned)nGains);
         fflush(stderr);
+        {
+            std::lock_guard<std::mutex> l(infoMu_);
+            devInfo_ = "rtl_tcp server " + addr_;
+            devDetail_ = detected_ ? magic : "Tuner " + tunerName(tuner_);
+        }
         // the samples missed while the connection was down (the receiver sees a gap of that many)
         if (lostAt_.time_since_epoch().count() != 0) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - lostAt_).count();
             const uint64_t n = (uint64_t)std::llround(sec * (rate_ > 0 ? rate_ : 0));
             lost_ += n;
             if (ring_) ring_->noteLost(n);
-            fprintf(stderr, "rtl_tcp: reconnected after %.1f s, about %llu samples lost\n", sec, (unsigned long long)n);
+            diagLog("rtl_tcp: reconnected after %.1f s, about %llu samples lost\n", sec, (unsigned long long)n);
             fflush(stderr);
             lostAt_ = {};
         }
@@ -173,7 +180,7 @@ protected:
             other = true;
             if (!autoNoted_) {
                 autoNoted_ = true;
-                fprintf(stderr, "rtl_tcp: %s greets as an RTL-SDR but %.2f Msps was asked for (Server radio: Auto): running it at that rate; "
+                diagLog("rtl_tcp: %s greets as an RTL-SDR but %.2f Msps was asked for (Server radio: Auto): running it at that rate; "
                                 "samples may drop if this really is an RTL-SDR (set Server radio to RTL-SDR to hold it at 2.56 Msps)\n", addr_.c_str(), s.sampleRate / 1e6);
                 fflush(stderr);
             }
@@ -254,7 +261,7 @@ protected:
             if (k < 0 && local_ && recvTimedOut()) {   // a silent local driver is waited for, the connection stays open
                 stalledMs += kStallMs;
                 if (stalledMs < kLocalStallMs) {
-                    if (stalledMs == kStallMs) { fprintf(stderr, "rtl_tcp: no samples from %s for %d s, still waiting (the driver app may be paused by the phone)\n", addr_.c_str(), kStallMs / 1000); fflush(stderr); }
+                    if (stalledMs == kStallMs) { diagLog("rtl_tcp: no samples from %s for %d s, still waiting (the driver app may be paused by the phone)\n", addr_.c_str(), kStallMs / 1000); fflush(stderr); }
                     continue;
                 }
             }
@@ -282,7 +289,7 @@ protected:
         }
         if (run_) {
             DIAG(274883, "The connection to the rtl_tcp server %s was lost, so the source tries to reconnect.", addr_.c_str());
-            fprintf(stderr, "rtl_tcp: lost the connection to %s\n", addr_.c_str());
+            diagLog("rtl_tcp: lost the connection to %s\n", addr_.c_str());
             fflush(stderr);
             lostAt_ = std::chrono::steady_clock::now();
         }
@@ -315,6 +322,8 @@ private:
     sock_t sock_ = kBadSock;
     std::mutex sendMu_;
     int tuner_ = kTunerUnknown;
+    mutable std::mutex infoMu_;
+    std::string devInfo_, devDetail_;
     bool autoNoted_ = false;
     bool local_ = false;      // the server is on this device (127.x, localhost): a longer stall limit
     bool detected_ = false;   // the greeting says another radio than an RTL-SDR

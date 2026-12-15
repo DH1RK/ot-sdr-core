@@ -94,7 +94,7 @@ struct SdrplayApi {
              lib.get(ReleaseDevice, "sdrplay_api_ReleaseDevice") && lib.get(GetErrorString, "sdrplay_api_GetErrorString") &&
              lib.get(GetDeviceParams, "sdrplay_api_GetDeviceParams") && lib.get(Init, "sdrplay_api_Init") && lib.get(Uninit, "sdrplay_api_Uninit") &&
              lib.get(Update, "sdrplay_api_Update");
-        if (!ok) { DIAG(720491, "The SDRplay API library %s lacks functions OnAir SDR needs, so SDRplay radios cannot be used (an API older than 3.x?).", lib.path.c_str()); fprintf(stderr, "SDRplay API library %s lacks functions OnAir SDR needs (an API older than 3.x?)\n", lib.path.c_str()); fflush(stderr); }
+        if (!ok) { DIAG(720491, "The SDRplay API library %s lacks functions OnAir SDR needs, so SDRplay radios cannot be used (an API older than 3.x?).", lib.path.c_str()); diagLog("SDRplay API library %s lacks functions OnAir SDR needs (an API older than 3.x?)\n", lib.path.c_str()); fflush(stderr); }
         if (ok) lib.opt(GetLastError, "sdrplay_api_GetLastError");
     }
     // The API wants Open() first and Close() last; it stays open while OnAir runs (a service that was not running yet is tried again on the
@@ -109,7 +109,7 @@ struct SdrplayApi {
         const sp::ErrT e = Open();
         if (e != sp::Success) {
             problem = "SDRplay API installed but its service is not running: start it, or reinstall the API";
-            if (!warnedService) fprintf(stderr, "SDRplay API found but its service is not running (sdrplay_api_Open: %s): start the \"SDRplay API\" service, or reinstall the SDRplay API from sdrplay.com\n", err(e).c_str());
+            if (!warnedService) diagLog("SDRplay API found but its service is not running (sdrplay_api_Open: %s): start the \"SDRplay API\" service, or reinstall the SDRplay API from sdrplay.com\n", err(e).c_str());
             warnedService = true;
             fflush(stderr);
             return false;
@@ -119,7 +119,7 @@ struct SdrplayApi {
         if (ve != sp::Success) {   // InvalidServiceVersion: the library and the running service come from different installs
             problem = "SDRplay API library and service do not match: reinstall the API from sdrplay.com";
             DIAG(438831, "The SDRplay API library does not work with the running service (%s), so SDRplay radios cannot be used.", err(ve).c_str());
-            fprintf(stderr, "SDRplay API: the library does not work with the running service (%s): reinstall the SDRplay API from sdrplay.com\n", err(ve).c_str());
+            diagLog("SDRplay API: the library does not work with the running service (%s): reinstall the SDRplay API from sdrplay.com\n", err(ve).c_str());
             fflush(stderr);
             Close();
             return false;
@@ -128,13 +128,13 @@ struct SdrplayApi {
         if (v < 3.065f || v >= 4.0f) {
             problem = "SDRplay API version not supported: install the current 3.x from sdrplay.com";
             DIAG(105794, "SDRplay API version %.2f is not supported (3.07 or a newer 3.x is needed), so SDRplay radios cannot be used.", v);
-            fprintf(stderr, "SDRplay API %.2f is not supported: OnAir SDR needs SDRplay API 3.07 or a newer 3.x (install the current one from sdrplay.com)\n", v);
+            diagLog("SDRplay API %.2f is not supported: OnAir SDR needs SDRplay API 3.07 or a newer 3.x (install the current one from sdrplay.com)\n", v);
             fflush(stderr);
             Close();
             return false;
         }
-        if (v > sp::kHeaderVersion + 0.005f) fprintf(stderr, "SDRplay API %.2f (newer than the %.2f OnAir SDR was written for; 3.x keeps its layouts, so it should work)\n", v, sp::kHeaderVersion);
-        else fprintf(stderr, "SDRplay API %.2f\n", v);
+        if (v > sp::kHeaderVersion + 0.005f) diagLog("SDRplay API %.2f (newer than the %.2f OnAir SDR was written for; 3.x keeps its layouts, so it should work)\n", v, sp::kHeaderVersion);
+        else diagLog("SDRplay API %.2f\n", v);
         fflush(stderr);
         version = v;
         opened = true;
@@ -410,7 +410,7 @@ protected:
             lowIfBw_ = sp::BW_Undefined;
             if (plan.ifType != sp::IF_Zero) {
                 fs = plan.fsHz; dec = plan.decimation; lowIfBw_ = plan.bw;
-                fprintf(stderr, "SDRplay: low IF %d kHz, ADC %.0f MS/s, decimation %d, output %.0f kS/s\n", (int)plan.ifType, fs / 1e6, dec, plan.outRate / 1e3);
+                diagLog("SDRplay: low IF %d kHz, ADC %.0f MS/s, decimation %d, output %.0f kS/s\n", (int)plan.ifType, fs / 1e6, dec, plan.outRate / 1e3);
                 fflush(stderr);
             }
             if (params_->devParams) params_->devParams->fsFreq.fsHz = fs;
@@ -519,7 +519,7 @@ protected:
                 const auto* detail = sdrplayApi().GetLastError(&dev_);
                 if (detail && detail->message[0]) initErr_ += ": " + trimmed(detail->message, sizeof detail->message);
             }
-            fprintf(stderr, "%s\n", initErr_.c_str());
+            diagLog("%s\n", initErr_.c_str());
             fflush(stderr);
             initState_ = -1;
             return;
@@ -528,7 +528,7 @@ protected:
         while (run_) {
             if (removed_) {   // returning lets the base class release the radio and open it again every second until it is back
                 DIAG(721652, "The SDRplay radio was unplugged or stopped working, so the stream ends.");
-                fprintf(stderr, "SDRplay: the radio was unplugged or stopped working; the stream has ended\n");
+                diagLog("SDRplay: the radio was unplugged or stopped working; the stream has ended\n");
                 fflush(stderr);
                 break;
             }
@@ -561,7 +561,7 @@ private:
         if (!st->cv.wait_for(lk, std::chrono::seconds(4), [&] { return st->done; })) {
             uninitStuck_ = true;
              DIAG(204377, "The SDRplay API did not stop the stream within 4 seconds, so the radio is given up (unplug it or restart the SDRplay API service).");
-             fprintf(stderr, "SDRplay: the API did not stop the stream within 4 s (the radio or the SDRplay service is stuck); giving up on it. Unplug the radio or restart the SDRplay API service.\n");
+             diagLog("SDRplay: the API did not stop the stream within 4 s (the radio or the SDRplay service is stuck); giving up on it. Unplug the radio or restart the SDRplay API service.\n");
             fflush(stderr);
         }
     }
@@ -665,7 +665,7 @@ private:
             if (p && p->powerOverloadParams.powerOverloadChangeType == sp::Overload_Detected) {
                 const unsigned n = ++self->overloads_;
                 if (n <= 5 || n % 100 == 0) {
-                    fprintf(stderr, "SDRplay: power overload (%u so far): the signal is too strong for the gain; lower the gain\n", n);
+                    diagLog("SDRplay: power overload (%u so far): the signal is too strong for the gain; lower the gain\n", n);
                     fflush(stderr);
                 }
             }
@@ -717,7 +717,7 @@ void listSdrplay(std::vector<DeviceInfo>& out) {
     api.LockDeviceApi();
     const sp::ErrT e = api.GetDevices(devs, &n, sp::kMaxDevices);
     api.UnlockDeviceApi();
-    if (e != sp::Success) { DIAG(345999, "Listing the SDRplay radios failed (%s), so none are shown.", api.err(e).c_str()); fprintf(stderr, "SDRplay API: cannot list the radios: %s\n", api.err(e).c_str()); fflush(stderr); n = 0; }
+    if (e != sp::Success) { DIAG(345999, "Listing the SDRplay radios failed (%s), so none are shown.", api.err(e).c_str()); diagLog("SDRplay API: cannot list the radios: %s\n", api.err(e).c_str()); fflush(stderr); n = 0; }
     { std::lock_guard<std::mutex> lk(api.mu); api.listed = (int)n; }
     std::vector<DeviceInfo> found;
     for (unsigned int i = 0; i < n && i < (unsigned)sp::kMaxDevices; i++) {
@@ -726,7 +726,7 @@ void listSdrplay(std::vector<DeviceInfo>& out) {
         const std::string serial = trimmed(dv.SerNo, sizeof dv.SerNo);
         const char* model = sdrplayModel(dv.hwVer);
         if (dv.hwVer == sp::kRspDuo && !(dv.rspDuoMode & sp::RspDuoMode_Single_Tuner)) {
-            fprintf(stderr, "SDRplay RSPduo %s is in use by another program (only its second tuner is free)\n", serial.c_str());
+            diagLog("SDRplay RSPduo %s is in use by another program (only its second tuner is free)\n", serial.c_str());
             fflush(stderr);
             continue;
         }
@@ -751,7 +751,7 @@ void listSdrplay(std::vector<DeviceInfo>& out) {
         // the RSPs tune 1 kHz (RSP1: 10 kHz) to 2 GHz (configure clamps to that): listed, so that the app warns instead
         d.minFreqHz = dv.hwVer == sp::kRsp1 ? 10e3 : 1e3; d.maxFreqHz = 2e9;
         if (ports[pi].find("Hi-Z") != std::string::npos) d.maxFreqHz = kHiZTopHz;   // the high-impedance HF input
-        fprintf(stderr, "SDRplay: found %s\n", d.name.c_str());
+        diagLog("SDRplay: found %s\n", d.name.c_str());
         found.push_back(d);
         }
     }
@@ -768,6 +768,7 @@ void listSdrplay(std::vector<DeviceInfo>& out) {
 }
 
 std::unique_ptr<IqSource> makeSdrplay(const DeviceInfo& d) {
+    if (!sdrplayApi().ok) return nullptr;   // the SDRplay API is not installed
     return std::make_unique<SdrplaySource>(d.nativeArgs, d);
 }
 

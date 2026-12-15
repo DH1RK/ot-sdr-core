@@ -2,7 +2,7 @@
  * Copyright (C) 2026 DH1RK
  * Additional attribution term under section 7(b) of the GNU GPL v3: see ot/ADDITIONAL-TERMS.md.
  *
- * ot_sdr.dll: several DVB-S2 receivers on one wide capture of a PlutoSDR compatible radio, built on
+ * ot_sdr.dll: several DVB-S2 receivers on one wide capture of a radio (a PlutoSDR compatible one, an RTL-SDR, an SDRplay, an Airspy ...), built on
  * the OnAir core. The C interface that OpenTuner loads (DH1RK/open_tuner #322).
  *
  * Frequencies are in Hz and, where not said otherwise, satellite (downlink) frequencies.
@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define OTS_API_VERSION 7
+#define OTS_API_VERSION 9
 #define OTS_MAX_CHANNELS 16
 #define OTS_SPECTRUM_BINS 4096
 
@@ -47,7 +47,9 @@ typedef struct ots_config {
     double gain_db;      /* manual gain, below 0: the radio's slow AGC */
     int32_t sample_bits; /* 16, or 8 (Tezuka firmware only, else the radio runs with 16) */
     int32_t use_gpu;     /* 0: error correction on the processor */
-    char uri[128];       /* "ip:192.168.2.40"; empty: the samples come from ots_feed() */
+    char uri[128];       /* where the radio is: "ip:192.168.2.40" for a Pluto, a device number for an RTL-SDR, "host:port" for rtl_tcp;
+                          * empty: the samples come from ots_feed() (and for an RTL-SDR, SDRplay or Airspy the first radio found) */
+    char radio[16];      /* the kind of radio, the driver names of the OnAir core: "pluto", "rtlsdr", "rtltcp", "sdrplay", "airspy" ...; empty: "pluto" */
 } ots_config;
 
 typedef struct ots_radio_status {
@@ -62,6 +64,8 @@ typedef struct ots_radio_status {
     float gain_min_db;     /* the manual gain range of the radio, both 0 when it cannot say */
     float gain_max_db;
     uint64_t clipped_samples; /* samples at or near full scale since the start (the converter is overloaded) */
+    char device[160];      /* what the radio is (name, USB strings), empty: not known */
+    char detail[64];       /* more of it (the tuner chip), empty: not known */
 } ots_radio_status;
 
 typedef struct ots_channel_status {
@@ -125,12 +129,22 @@ OTS_API int ots_read_ts(ots_receiver* receiver, int channel, uint8_t* buffer, in
 OTS_API int ots_get_channel_status(ots_receiver* receiver, int channel, ots_channel_status* status);
 OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status);
 
+/* The log of the library (drivers, radio libraries): every line goes to the callback instead of stderr. A line of the detail level
+   starts with "[v] ". detail != 0 switches those lines on. Call before ots_create; a NULL callback goes back to stderr. */
+typedef void (*ots_log_callback)(const char* line);
+OTS_API void ots_set_log(ots_log_callback callback, int detail);
+
 /* The recent symbols of a channel after carrier recovery (unit mean power) as interleaved I, Q floats, at most max_points of them.
  * Returns the number of points, 0 when the channel is off or has none. */
 OTS_API int ots_get_constellation(ots_receiver* receiver, int channel, float* iq, int max_points);
 
 /* Changes the gain while the receiver runs: gain_db >= 0 sets it by hand (dB), below 0 gives the control to the radio's AGC. */
 OTS_API int ots_set_gain(ots_receiver* receiver, double gain_db);
+
+/* Moves the window of the capture while the receiver runs: the radio is tuned to center_freq - lnb_lo, every channel that still fits is
+ * restarted with its new offset (it has to lock again), a channel that no longer fits is switched off.
+ * Returns the number of channels that were switched off (0 or more), or a negative OTS_ERROR_* code. */
+OTS_API int ots_set_center(ots_receiver* receiver, double center_freq);
 
 /* The spectrum of the whole capture in dB relative to full scale, lowest frequency first.
  * count must be at least OTS_SPECTRUM_BINS. floor_db (may be NULL) gets the noise floor.

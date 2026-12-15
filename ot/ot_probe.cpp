@@ -43,6 +43,9 @@ struct ChannelSpec {
 
 struct Options {
     std::string uri = "ip:192.168.2.40";
+    std::string radio;          // the kind of radio: pluto (default), rtlsdr, rtltcp, sdrplay, airspy
+    double moveMhz = 0;         // moves the centre of the capture by this much (ots_set_center) ...
+    double moveAfter = 0;       // ... after this many seconds
     double rate = 12e6;         // capture sample rate, Hz
     double centerMhz = 10494.5; // centre of the capture, satellite frequency
     double lnbMhz = 9360.0;     // LNB oscillator
@@ -58,7 +61,9 @@ struct Options {
 
 void usage() {
     std::puts("ot_probe [options]\n"
-              "  --uri ip:ADDRESS   radio (default ip:192.168.2.40)\n"
+              "  --uri ip:ADDRESS   radio (default ip:192.168.2.40; RTL-SDR: the number, rtl_tcp: host:port)\n"
+              "  --radio KIND       pluto (default), rtlsdr, rtltcp, sdrplay or airspy\n"
+              "  --move MHZ:SEC     after SEC seconds move the centre of the capture by MHZ (ots_set_center)\n"
               "  --channel MHZ:KS   satellite frequency and symbol rate, may be given several times\n"
               "                     (default 10491.5:1500, the beacon)\n"
               "  --center MHZ       centre of the capture (default 10494.5)\n"
@@ -82,6 +87,13 @@ bool parse(int argc, char** argv, Options& o) {
         if (i + 1 >= argc) return false;
         const std::string v = argv[++i];
         if (a == "--uri") o.uri = v;
+        else if (a == "--radio") o.radio = v;
+        else if (a == "--move") {
+            const size_t colon = v.find(':');
+            if (colon == std::string::npos) return false;
+            o.moveMhz = std::atof(v.substr(0, colon).c_str());
+            o.moveAfter = std::atof(v.c_str() + colon + 1);
+        }
         else if (a == "--center") o.centerMhz = std::atof(v.c_str());
         else if (a == "--rate") o.rate = std::atof(v.c_str()) * 1e6;
         else if (a == "--lnb") o.lnbMhz = std::atof(v.c_str());
@@ -239,7 +251,10 @@ int main(int argc, char** argv) {
     config.gain_db = o.gainDb;
     config.sample_bits = o.cs8 ? 8 : 16;
     config.use_gpu = o.cpuOnly ? 0 : 1;
-    if (!o.selftest) std::snprintf(config.uri, sizeof config.uri, "%s", o.uri.c_str());
+    if (!o.selftest) {
+        std::snprintf(config.uri, sizeof config.uri, "%s", o.uri.c_str());
+        std::snprintf(config.radio, sizeof config.radio, "%s", o.radio.c_str());
+    }
 
     std::vector<float> test;
     std::vector<int16_t> signal;
@@ -288,7 +303,14 @@ int main(int argc, char** argv) {
     const double firstCpu = cpuSeconds();
     double lastCpu = firstCpu;
 
+    bool moved = false;
     while (!gStop) {
+        if (o.moveMhz != 0 && !moved && std::chrono::duration<double>(Clock::now() - begin).count() >= o.moveAfter) {
+            moved = true;
+            o.centerMhz += o.moveMhz;
+            const int off = ots_set_center(receiver, o.centerMhz * 1e6);
+            std::printf("Centre moved to %.3f MHz: %s %d\n", o.centerMhz, off >= 0 ? "channels switched off:" : "error", off);
+        }
         if (o.selftest) {
             // played at the real rate, so the load figures mean the same as with a radio
             if (fed + kBlockSize > signal.size() / 2) break;

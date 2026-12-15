@@ -221,6 +221,8 @@ public:
     virtual bool realtimeHardware() const { return false; }
     // The radio's own spectrum over [centre - rate/2, centre + rate/2) in `bins` bins, when it has one that shows more than its IQ does (false: use the IQ's)
     virtual bool wideSpectrum(size_t bins, WideLine& out) { (void)bins; (void)out; return false; }
+    virtual std::string deviceInfo() const { return {}; }     // what the radio is (name, USB strings), for a status display; empty: not known
+    virtual std::string deviceDetail() const { return {}; }   // more of it (the tuner chip, the library), empty: not known
     virtual std::string statusNote() const { return {}; }   // stream trouble for the status line (overflow counts ...); empty while clean
     // A running count of delivered samples that the radio itself marked as taken while its converter was overdriven, for radios whose
     // samples cannot show it (calibrated floats after the radio's own filter: a strong signal outside the stream clips the converter and

@@ -10,8 +10,10 @@
 
 #include "dect2/common/mathconst.h"
 #include "dect2/dvbs/dvbs_gen.h"
+#include "dect2/engine/mode_tuning.h"
 #include "dect2/source/source.h"
 #include "dect2/tx/tx_control.h"
+#include "source/native_common.h"
 
 #include <cmath>
 #include <utility>
@@ -62,8 +64,22 @@ RadioSetting choiceSetting(const std::string& key, const std::string& label, con
 // the radio is given by its address, nothing is searched for
 bool networkDiscovery() { return false; }
 
+// the RTL-SDR driver only asks for the name of a mode in its messages; the mode catalogue of OnAir is not part of this library
+const ModeTuning* modeTuning(int) { return nullptr; }
+
 // the library only receives
 TxHwPlan plutoTxPlan(const TxTune&, double, TxHwRange, double) {
+    TxHwPlan plan;
+    plan.err = "transmitting is not part of this library";
+    return plan;
+}
+
+bool txHwApply(const TxHwPlan&, TxHwOps&, bool, std::string& err) {
+    err = "transmitting is not part of this library";
+    return false;
+}
+
+TxHwPlan hackrfTxPlan(const TxTune&) {
     TxHwPlan plan;
     plan.err = "transmitting is not part of this library";
     return plan;
@@ -85,4 +101,15 @@ double rrcAt(double t, double a) {
 }
 
 } // namespace dvbs
+
+// The rtl_tcp driver names the capabilities of the network radios that are not part of this library. Without these definitions the linker
+// takes their drivers along, and with them the audio and video code of OnAir and FFmpeg.
+namespace native {
+void spyServerCaps(DeviceInfo&) {}
+void sdrppCaps(DeviceInfo&) {}
+void tciCaps(DeviceInfo&) {}
+void nrspStCaps(DeviceInfo&) {}
+void kiwiSdrCaps(DeviceInfo&) {}
+void openWebRxCaps(DeviceInfo&) {}
+} // namespace native
 } // namespace dect2

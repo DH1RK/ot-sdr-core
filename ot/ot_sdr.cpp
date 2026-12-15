@@ -10,6 +10,7 @@
 
 #include "ot_sdr.h"
 
+#include "dect2/common/diag.h"
 #include "dect2/common/ring.h"
 #include "dect2/dvbs/dvbs_rx.h"
 #include "dect2/engine/channelizer.h"
@@ -58,6 +59,9 @@ public:
     ~Channel() { close(); }
 
     void setStandard(int standard) { receiver_.setStandardHint(standard); }
+
+    double freq() const { return freq_; }
+    double symbolRate() const { return symbolRate_; }
 
     // the recent symbols of the last telemetry (refreshed with every status poll), thinned to at most maxPoints
     int constellation(float* iq, int maxPoints) {
@@ -272,6 +276,30 @@ void loadRadioLibrary() {
 
 } // namespace
 
+// The radios ot_sdr offers. Only these drivers are linked in: makeNativeSource() would pull in every driver of OnAir, with FFmpeg and HackRF.
+namespace dect2 { std::unique_ptr<IqSource> makeUsbHackrfSource(const std::string& serial); }
+
+// A HackRF has two stages, not one gain: the LNA (0 to 40 dB in steps of 8) and the VGA (0 to 62 dB in steps of 2). One total gain of 0 to 102 dB is
+// split so that the LNA, which costs the least noise, takes its share first (about 2/5 of the total), the VGA the rest. The amplifier stays off.
+static constexpr double kHackrfMaxGainDb = 102;
+static void splitHackrfGain(double totalDb, TuneSettings& tune) {
+    const double total = std::min(kHackrfMaxGainDb, std::max(0.0, totalDb));
+    const int lna = std::min(40, 8 * (int)std::lround(total * 0.4 / 8));
+    tune.lnaDb = lna;
+    tune.vgaDb = std::min(62, 2 * (int)std::lround((total - lna) / 2));
+    tune.ampOn = false;
+}
+
+static std::unique_ptr<IqSource> makeSource(const std::string& board, const DeviceInfo& device) {
+    if (board == "pluto") return native::makePluto(device);
+    if (board == "rtlsdr") return native::makeRtl(device);
+    if (board == "rtltcp") return native::makeRtlTcp(device);
+    if (board == "sdrplay") return native::makeSdrplay(device);
+    if (board == "airspy") return native::makeAirspy(device);
+    if (board == "hackrf") return makeUsbHackrfSource(device.nativeArgs);   // our own USB driver, no libhackrf
+    return nullptr;
+}
+
 struct ots_receiver {
     ots_config config{};
     std::atomic<int> standard[OTS_MAX_CHANNELS];     // the standard each channel searches (#336), DVB-S2 until set
@@ -358,13 +386,17 @@ struct ots_receiver {
         sampleRate = config.sample_rate;
         sampleBits = config.sample_bits == 8 ? 8 : 16;
         scanner.configure(sampleRate);
-        if (!config.uri[0]) return true;
+        if (!config.uri[0] && !config.radio[0]) return true;   // no radio: the samples come from ots_feed()
         loadRadioLibrary();
+
+        // the kind of radio is the driver name of the OnAir core; empty means the PlutoSDR (before interface version 8 the only one)
+        const std::string board = config.radio[0] ? config.radio : "pluto";
+        const bool pluto = board == "pluto";
 
         DeviceInfo device;
         device.kind = DeviceInfo::Native;
-        device.board = "pluto";
-        device.name = "pluto";
+        device.board = board;
+        device.name = board;
         device.nativeArgs = config.uri;
 
         TuneSettings tune;
@@ -372,14 +404,16 @@ struct ots_receiver {
         tune.sampleRate = config.sample_rate;
         tune.rateChosen = true;
         tune.bandwidthMhz = config.sample_rate / 1e6;
-        if (config.gain_db >= 0) { tune.gainDb = config.gain_db; tune.radio["gainmode"] = "manual"; }
-        else tune.radio["gainmode"] = "slow_attack";
-        if (sampleBits == 8) tune.radio["iqformat"] = "cs8";
+        if (config.gain_db >= 0) { tune.gainDb = config.gain_db; if (board == "hackrf") splitHackrfGain(config.gain_db, tune); }
+        if (pluto) {   // the settings of the PlutoSDR driver; the other drivers keep their own defaults for them
+            tune.radio["gainmode"] = config.gain_db >= 0 ? "manual" : "slow_attack";
+            if (sampleBits == 8) tune.radio["iqformat"] = "cs8";
+        }
 
         tune_ = tune;
-        source = native::makePluto(device);
+        source = makeSource(board, device);
         if (!source || !source->start(tune, ring, error)) {
-            if (error.empty()) error = "no driver for this radio";
+            if (error.empty()) error = "the driver of this radio is not available (its library is missing, see the log): " + board;
             source.reset();
             return false;
         }
@@ -388,7 +422,9 @@ struct ots_receiver {
             error = "the radio does not run at the sample rate that was asked for";
             return false;
         }
-        if (sampleBits == 8) {
+        if (sampleBits == 8 && !pluto) {
+            sampleBits = 16;   // 8 bit is a format of the PlutoSDR driver with the Tezuka firmware, the other drivers deliver floating point samples
+        } else if (sampleBits == 8) {
             // the driver offers the format only for the Tezuka firmware and else sends 16 bit
             const DeviceInfo entry = native::plutoDevice(config.uri);
             const bool offered = std::any_of(entry.settings.begin(), entry.settings.end(),
@@ -421,6 +457,7 @@ OTS_API ots_receiver* ots_create(const ots_config* config, char* error, int erro
             auto receiver = std::make_unique<ots_receiver>();
             receiver->config = *config;
             receiver->config.uri[sizeof receiver->config.uri - 1] = 0;
+            receiver->config.radio[sizeof receiver->config.radio - 1] = 0;
             if (receiver->open(reason)) return receiver.release();
         }
     } catch (const std::exception& e) {
@@ -437,6 +474,7 @@ OTS_API void ots_destroy(ots_receiver* receiver) { delete receiver; }
 OTS_API int ots_set_channel(ots_receiver* receiver, int channel, double freq, double symbol_rate) {
     if (!receiver || channel < 0 || channel >= OTS_MAX_CHANNELS || symbol_rate < 0) return OTS_ERROR_ARGUMENT;
     try {
+        std::lock_guard<std::mutex> window(receiver->tuneMutex);   // the window is not moved meanwhile (ots_set_center)
         std::shared_ptr<Channel> fresh;
         if (symbol_rate > 0) {
             if (std::abs(freq - receiver->config.center_freq) + symbol_rate * 1.35 / 2 > receiver->sampleRate / 2) return OTS_ERROR_WINDOW;
@@ -451,6 +489,40 @@ OTS_API int ots_set_channel(ots_receiver* receiver, int channel, double freq, do
         }
         if (old) old->close();
         return OTS_OK;
+    } catch (...) {
+        return OTS_ERROR_RECEIVER;
+    }
+}
+
+OTS_API int ots_set_center(ots_receiver* receiver, double center_freq) {
+    if (!receiver || center_freq <= 0) return OTS_ERROR_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> window(receiver->tuneMutex);
+        if (receiver->source) {
+            TuneSettings tune = receiver->tune_;
+            tune.centerHz = center_freq - receiver->config.lnb_lo;
+            std::string error;
+            if (!receiver->source->retune(tune, error)) return OTS_ERROR_RECEIVER;
+            receiver->tune_ = tune;
+        }
+        receiver->config.center_freq = center_freq;
+        int switched_off = 0;
+        for (int number = 0; number < OTS_MAX_CHANNELS; number++) {
+            const std::shared_ptr<Channel> old = receiver->channel(number);
+            if (!old) continue;
+            std::shared_ptr<Channel> fresh;
+            if (std::abs(old->freq() - center_freq) + old->symbolRate() * 1.35 / 2 <= receiver->sampleRate / 2) {
+                fresh = std::make_shared<Channel>(old->freq(), old->symbolRate(), receiver->sampleRate, center_freq);
+                if (!fresh->start(receiver->sampleRate, receiver->config.use_gpu != 0, receiver->standard[number])) fresh.reset();
+            }
+            if (!fresh) switched_off++;
+            {
+                std::lock_guard<std::mutex> lock(receiver->channelsMutex);
+                receiver->channels[number] = fresh;
+            }
+            old->close();
+        }
+        return switched_off;
     } catch (...) {
         return OTS_ERROR_RECEIVER;
     }
@@ -485,6 +557,14 @@ OTS_API int ots_get_constellation(ots_receiver* receiver, int channel, float* iq
     return 0;
 }
 
+static ots_log_callback gLogCallback = nullptr;
+OTS_API void ots_set_log(ots_log_callback callback, int detail) {
+    gLogCallback = callback;
+    dect2::diag::setDebug(detail != 0);
+    if (!callback) { dect2::setDiagSink(nullptr); return; }
+    dect2::setDiagSink([](const std::string& line) { if (gLogCallback) gLogCallback(line.c_str()); });
+}
+
 OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* status) {
     if (!receiver || !status) return OTS_ERROR_ARGUMENT;
     *status = ots_radio_status{};
@@ -498,12 +578,19 @@ OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* statu
         const float peak = std::max(receiver->peakLastSecond.load(), receiver->peakRunning.load());
         status->peak_dbfs = peak > 1e-6f ? 20.f * std::log10(peak) : -200.f;
         status->clipped_samples = receiver->clipped.load() + (receiver->source ? receiver->source->adcOverloadSamples() : 0);
+        if (receiver->source) {
+            copyText(status->device, sizeof status->device, receiver->source->deviceInfo());
+            copyText(status->detail, sizeof status->detail, receiver->source->deviceDetail());
+        }
         status->gain_db = -1000.f;
         if (receiver->source) {
             double lo = 0, hi = 0;
             if (receiver->source->gainRangeDb(lo, hi)) {
                 status->gain_min_db = static_cast<float>(std::max(0.0, lo));
                 status->gain_max_db = static_cast<float>(hi);
+            } else if (std::string(receiver->config.radio) == "hackrf") {
+                status->gain_min_db = 0;
+                status->gain_max_db = static_cast<float>(kHackrfMaxGainDb);
             }
             // asking the radio costs a round trip over the network: about once a second
             const int64_t now = ots_receiver::nowMs();
@@ -512,6 +599,7 @@ OTS_API int ots_get_radio_status(ots_receiver* receiver, ots_radio_status* statu
                 receiver->gainDb = receiver->source->currentGainDb();
             }
             status->gain_db = static_cast<float>(receiver->gainDb.load());
+            if (status->gain_db < -999 && std::string(receiver->config.radio) == "hackrf") status->gain_db = static_cast<float>(receiver->tune_.gainDb);   // it cannot be read back
         }
     }
     return OTS_OK;
@@ -523,6 +611,7 @@ OTS_API int ots_set_gain(ots_receiver* receiver, double gain_db) {
     TuneSettings tune = receiver->tune_;
     if (gain_db >= 0) {
         tune.gainDb = gain_db;
+        if (receiver->config.radio[0] && std::string(receiver->config.radio) == "hackrf") splitHackrfGain(gain_db, tune);
         tune.radio["gainmode"] = "manual";
     } else {
         tune.radio["gainmode"] = "slow_attack";
@@ -545,7 +634,7 @@ OTS_API int ots_get_spectrum(ots_receiver* receiver, float* db, int count, float
 }
 
 OTS_API int ots_feed(ots_receiver* receiver, const float* iq, int samples) {
-    if (!receiver || !iq || samples < 0 || receiver->config.uri[0]) return OTS_ERROR_ARGUMENT;
+    if (!receiver || !iq || samples < 0 || receiver->config.uri[0] || receiver->config.radio[0]) return OTS_ERROR_ARGUMENT;
     for (int done = 0; done < samples;) {
         const size_t n = std::min(kBlockSize, static_cast<size_t>(samples - done));
         auto block = std::make_shared<std::vector<cf32>>(n);

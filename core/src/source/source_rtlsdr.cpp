@@ -8,6 +8,7 @@
 #include "dect2/engine/mode_tuning.h"
 #include "dect2/common/platform.h"
 #include <deque>
+#include <mutex>
 #include <map>
 #include "rtl_fd_shim.h"
 #include "dect2/sweep/settle_gate.h"
@@ -246,6 +247,8 @@ class RtlSource : public NativeSource {
 public:
     RtlSource(uint32_t index, std::string serial) : index_(index), serial_(std::move(serial)) {}
     ~RtlSource() override { stop(); }
+    std::string deviceInfo() const override { std::lock_guard<std::mutex> l(infoMutex_); return devInfo_; }
+    std::string deviceDetail() const override { std::lock_guard<std::mutex> l(infoMutex_); return devDetail_; }
 
 protected:
     bool openDevice(const TuneSettings& s, std::string& err) override {
@@ -267,11 +270,12 @@ protected:
             return false;
         }
         tuner_ = rtl().get_tuner_type ? rtl().get_tuner_type(dev_) : kTunerUnknown;
+        describeDevice(index);
         refineRtlModel(dev_, index, tuner_, model_);
         if (model_ == kGeneric && radioFlag(s, "dxp")) model_ = kDxPatrol;   // the user said so
         if (model_ == kGeneric && radioFlag(s, "v4")) model_ = kBlogV4;      // #663 / #337: a V4 / V4L under another name (clone, rebranded, USB strings rewritten): HF through the library's upconverter
         v4_ = model_ == kBlogV4;
-        fprintf(stderr, "RTL-SDR: %s librtlsdr, model %s, tuner %d, Blog HF upconverter in driver: %s\n",
+        diagLog("RTL-SDR: %s librtlsdr, model %s, tuner %d, Blog HF upconverter in driver: %s\n",
                 rtl().lib.path.c_str(), v4_ ? "V4" : model_ == kBlogV3 ? "V3" : model_ == kDxPatrol ? "DXpatrol" : "generic", tuner_,
                 rtl().blogLib ? "yes" : "no");
         fflush(stderr);
@@ -290,6 +294,27 @@ protected:
     template <class F> static int again(F f) { const int r = f(); return r < 0 ? f() : r; }
     double lastTuneHz_ = -1;
     bool scan_ = false;   // opened in scan mode (TuneSettings::scanMode): small USB transfers
+    // what the radio is: the USB strings ("Realtek RTL2838UHIDIR, SN 00000001") and the name of the library ("Generic RTL2832U OEM"); the tuner chip
+    void describeDevice(uint32_t index) {
+        char vendor[256] = {0}, product[256] = {0}, serial[256] = {0};
+        std::string info;
+        if (rtl().get_device_usb_strings && rtl().get_device_usb_strings(index, vendor, product, serial) == 0) {
+            info = trimmed(vendor, sizeof vendor);
+            const std::string p = trimmed(product, sizeof product), sn = trimmed(serial, sizeof serial);
+            if (!p.empty()) info += (info.empty() ? "" : " ") + p;
+            if (!sn.empty()) info += ", SN " + sn;
+        }
+        const char* name = rtl().get_device_name ? rtl().get_device_name(index) : nullptr;
+        if (name && *name) info += (info.empty() ? "" : " (") + std::string(name) + (info.empty() ? "" : ")");
+        const char* chip = tuner_ == kE4000 ? "E4000" : tuner_ == kFC0012 ? "FC0012" : tuner_ == kFC0013 ? "FC0013" : tuner_ == kFC2580 ? "FC2580"
+                         : tuner_ == kR820T ? "R820T" : tuner_ == kR828D ? "R828D" : "";
+        std::lock_guard<std::mutex> l(infoMutex_);
+        devInfo_ = info;
+        devDetail_ = *chip ? std::string("Tuner ") + chip : std::string();
+    }
+    mutable std::mutex infoMutex_;
+    std::string devInfo_, devDetail_;
+
     bool configure(const TuneSettings& s, std::string& err, bool live) override {
         if (!dev_) { DIAG_DEBUG(669489, "The RTL-SDR was asked to configure itself while no device is open, so nothing is changed."); return false; }
         if (!live) {
@@ -350,7 +375,7 @@ protected:
             again([&] { return rtl().set_direct_sampling(dev_, ds); });
             ds_ = ds;
             if (!ds) offset_ = false;   // offset tuning is refused while direct sampling is on: set again below
-            fprintf(stderr, "RTL-SDR: direct sampling%s %s at %s MHz\n", ds == 1 ? " (I branch)" : " (Q branch)", ds ? "on" : "off", mhz(f).c_str());
+            diagLog("RTL-SDR: direct sampling%s %s at %s MHz\n", ds == 1 ? " (I branch)" : " (Q branch)", ds ? "on" : "off", mhz(f).c_str());
             fflush(stderr);
         }
         // frequency correction in whole ppm (the library also corrects the sample clock); a library without it: the frequency asked for
@@ -361,7 +386,7 @@ protected:
             if (p != ppm_) {
                 const int r = again([&] { return rtl().set_freq_correction(dev_, p); });   // -2: already set
                 if (r == 0 || r == -2) ppm_ = p;
-                else { DIAG(541376, "The RTL-SDR driver refused a frequency correction of %d ppm with code %d, so the old correction stays.", p, r); fprintf(stderr, "RTL-SDR: the frequency correction of %d ppm was refused (%d)\n", p, r); fflush(stderr); }
+                else { DIAG(541376, "The RTL-SDR driver refused a frequency correction of %d ppm with code %d, so the old correction stays.", p, r); diagLog("RTL-SDR: the frequency correction of %d ppm was refused (%d)\n", p, r); fflush(stderr); }
             }
         } else tuneHz = ppmCorrectedHz(f, ppm);
         // offset tuning (E4000 / FC00xx only, TuneSettings "offset")
@@ -388,7 +413,7 @@ protected:
         const bool writeBias = live ? s.biasTee != bias_ : (s.biasTee || model_ == kBlogV3 || model_ == kBlogV4);
         if (rtl().set_bias_tee && writeBias) {
             if (again([&] { return rtl().set_bias_tee(dev_, s.biasTee ? 1 : 0); }) == 0) bias_ = s.biasTee;
-            else if (s.biasTee) { DIAG(821014, "The RTL-SDR refused to switch the antenna bias-tee on, so the antenna gets no power."); fprintf(stderr, "RTL-SDR: the radio refused the bias-tee\n"); fflush(stderr); }
+            else if (s.biasTee) { DIAG(821014, "The RTL-SDR refused to switch the antenna bias-tee on, so the antenna gets no power."); diagLog("RTL-SDR: the radio refused the bias-tee\n"); fflush(stderr); }
         }
         // the tuner offers a fixed list of gains (tenths of a dB): take the closest
         const int n = rtl().get_tuner_gains(dev_, nullptr);
@@ -573,6 +598,7 @@ void listRtl(std::vector<DeviceInfo>& out) {
 }
 
 std::unique_ptr<IqSource> makeRtl(const DeviceInfo& d) {
+    if (!rtl().ok) return nullptr;   // librtlsdr is not there: the driver would call functions that are not loaded
     return std::make_unique<RtlSource>((uint32_t)strtoul(d.nativeArgs.c_str(), nullptr, 10), d.serial);
 }
 
