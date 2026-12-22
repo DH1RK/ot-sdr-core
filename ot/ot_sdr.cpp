@@ -40,6 +40,53 @@ namespace {
 constexpr size_t kBlockSize = 65536;
 constexpr double kQueueSeconds = 0.5;       // signal that may wait for a slow channel before it is thrown away
 constexpr size_t kTsBufferBytes = 188 * 22000; // about 4 MB of transport stream may wait for the reader
+constexpr double kSearchMarginHz = 80e3;    // free spectrum beside the carrier, which the carrier search needs (15 and 30 kHz lost signals)
+
+// Low pass in front of a receiver (windowed sinc): its carrier search takes what it finds, so the neighbours of the wanted
+// signal inside the channel would lead it between two carriers.
+class NeighbourFilter {
+public:
+    void configure(double rate, double symbolRate) {
+        const double pass = 0.675 * symbolRate + kSearchMarginHz;   // half the carrier at roll-off 0.35, and the margin
+        const double transition = std::max(100e3, 0.2 * symbolRate);
+        const double cutoff = (pass + transition / 2) / rate;
+        taps_.clear();
+        if (pass + transition >= rate / 2) return;   // the channel is not wider than that
+        const size_t n = static_cast<size_t>(std::ceil(3.3 * rate / transition)) | 1;
+        const double pi = 3.14159265358979323846, mid = (n - 1) / 2.0;
+        double sum = 0;
+        for (size_t i = 0; i < n; i++) {
+            const double t = i - mid;
+            const double h = (t == 0 ? 2 * cutoff : std::sin(2 * pi * cutoff * t) / (pi * t)) * (0.54 - 0.46 * std::cos(2 * pi * i / (n - 1)));
+            taps_.push_back(static_cast<float>(h));
+            sum += h;
+        }
+        for (float& h : taps_) h = static_cast<float>(h / sum);
+        history_.assign(n - 1, cf32(0, 0));
+    }
+
+    const std::vector<cf32>& process(const std::vector<cf32>& in) {
+        if (taps_.empty()) return in;
+        history_.insert(history_.end(), in.begin(), in.end());
+        const size_t n = taps_.size();
+        out_.resize(in.size());
+        const float* x = reinterpret_cast<const float*>(history_.data());
+        for (size_t k = 0; k < out_.size(); k++) {
+            float re = 0, im = 0;
+            for (size_t i = 0; i < n; i++) {
+                re += taps_[i] * x[2 * (k + i)];
+                im += taps_[i] * x[2 * (k + i) + 1];
+            }
+            out_[k] = cf32(re, im);
+        }
+        history_.erase(history_.begin(), history_.begin() + in.size());
+        return out_;
+    }
+
+private:
+    std::vector<float> taps_;
+    std::vector<cf32> history_, out_;
+};
 
 void copyText(char* to, size_t size, const std::string& from) {
     const size_t n = std::min(size - 1, from.size());
@@ -80,6 +127,7 @@ public:
 
     bool start(double captureRate, bool useGpu, int standard) {
         if (!filter_.configure(captureRate, offsetHz_, channelRate_)) return false;
+        neighbours_.configure(channelRate_, symbolRate_);
         receiver_.setPacketCallback([this](const uint8_t* pk, size_t n, double secs) { packets(pk, n, secs); });
         receiver_.configure(channelRate_);
         receiver_.setSymbolRate(symbolRate_);
@@ -223,8 +271,9 @@ private:
             output.clear();
             filter_.process(block->data(), block->size(), output);
             if (!output.empty()) {
-                measureLevel(output);
-                receiver_.feed(output.data(), output.size());
+                measureLevel(output);   // the level keeps its meaning: the whole channel
+                const std::vector<cf32>& own = neighbours_.process(output);
+                receiver_.feed(own.data(), own.size());
             }
         }
     }
@@ -234,6 +283,7 @@ private:
     const double offsetHz_, channelRate_;
 
     ChannelFilter filter_;
+    NeighbourFilter neighbours_;
     DvbsReceiver receiver_;
 
     std::mutex queueMutex_;
