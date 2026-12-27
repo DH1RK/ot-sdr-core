@@ -41,13 +41,17 @@ constexpr size_t kBlockSize = 65536;
 constexpr double kQueueSeconds = 0.5;       // signal that may wait for a slow channel before it is thrown away
 constexpr size_t kTsBufferBytes = 188 * 22000; // about 4 MB of transport stream may wait for the reader
 constexpr double kSearchMarginHz = 80e3;    // free spectrum beside the carrier, which the carrier search needs (15 and 30 kHz lost signals)
+constexpr double kWideSymbolRate = 1000e3;     // from here the low pass passes +- the symbol rate
 
 // Low pass in front of a receiver (windowed sinc): its carrier search takes what it finds, so the neighbours of the wanted
 // signal inside the channel would lead it between two carriers.
 class NeighbourFilter {
 public:
     void configure(double rate, double symbolRate) {
-        const double pass = 0.675 * symbolRate + kSearchMarginHz;   // half the carrier at roll-off 0.35, and the margin
+        double pass = 0.675 * symbolRate + kSearchMarginHz;   // half the carrier at roll-off 0.35, and the margin
+        // A wide carrier needs more beside it: with 80 kHz the 1500 kS beacon was not found, with 240 kHz and more it was
+        // (DH1RK/OpenReceiver#500).
+        if (symbolRate >= kWideSymbolRate) pass = std::max(pass, symbolRate);
         const double transition = std::max(100e3, 0.2 * symbolRate);
         const double cutoff = (pass + transition / 2) / rate;
         taps_.clear();
